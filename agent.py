@@ -1,0 +1,717 @@
+"""Qamar AI agent FX - Main entry point, loop, agent lock aur safe shutdown."""
+
+from __future__ import annotations
+
+import ctypes
+from datetime import datetime
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+import threading
+import traceback
+from typing import Any
+
+from ai_advisor import AIAdvisor
+from config_loader import load_config
+from journal import Journal
+from news_filter import NewsFilter
+from risk_panel import RiskPanel
+from state import AgentState
+from strategy import (
+    LiquidityTrapStrategy,
+    SameLevelStrategy,
+    TrapSignal,
+    aggregate_candles,
+    build_strategy,
+)
+from terminal import ControlNotFoundError, ExnessTerminal, TerminalError
+from trade_engine import TradeEngine
+from voice import Voice
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+LOCK_FILE = "agent.lock"
+LOCK_STALE_SECONDS = 60
+LOCK_HEARTBEAT_SECONDS = 10
+
+
+def decide_entry(
+    config: dict[str, Any],
+    strategy: LiquidityTrapStrategy | SameLevelStrategy | None = None,
+    price: float | None = None,
+) -> tuple[TrapSignal | None, str]:
+    """Evaluates active price-action strategy (no random entries)."""
+    if strategy is None:
+        return None, "waiting-candles"
+    signal_obj = strategy.evaluate(price)
+    if signal_obj is not None:
+        return signal_obj, signal_obj.reason
+    return None, "waiting-setup"
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Checks whether an OS process with the given PID is still active."""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    process_query_limited = 0x1000
+    still_active = 259
+    handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, int(pid))
+    if not handle:
+        return ctypes.GetLastError() == 5
+    try:
+        code = ctypes.c_ulong(0)
+        if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return int(code.value) == still_active
+        return False
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _take_lock(lock_path: Path, pid: int | None = None, *, check_dead_pid: bool = False) -> bool:
+    """Atomic agent.lock banata hai; stale (>60s) ya dead-PID lock hata kar naya leta hai."""
+    owner_pid = str(pid if pid is not None else os.getpid())
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, owner_pid.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                raw_pid = lock_path.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                continue
+            except Exception:
+                raw_pid = ""
+            stale = age > LOCK_STALE_SECONDS
+            if not stale and check_dead_pid and raw_pid.isdigit():
+                existing_pid = int(raw_pid)
+                if existing_pid != int(owner_pid) and not _is_pid_running(existing_pid):
+                    stale = True
+            if stale:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except Exception:
+                    return False
+                continue
+            return False
+    return False
+
+
+def _heartbeat_lock(lock_path: Path) -> None:
+    """Chal rahe agent ke lock ka timestamp taaza rakhta hai."""
+    try:
+        if lock_path.exists():
+            os.utime(lock_path, None)
+    except Exception:
+        pass
+
+
+def _drop_lock(lock_path: Path) -> None:
+    """Agent band hone par agent.lock mita deta hai."""
+    try:
+        lock_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+class Agent:
+    """Qamar AI agent FX ka markazi controller."""
+
+    def __init__(
+        self,
+        config_path: str | Path = PROJECT_ROOT / "config.yaml",
+        *,
+        cache_path: str | Path | None = None,
+    ) -> None:
+        self.config = load_config(config_path)
+        self.state = AgentState(self.config)
+        self.voice = Voice(self.config, self.state)
+        self.journal = Journal(PROJECT_ROOT / "trades_log.jsonl")
+        self.news = NewsFilter(self.config)
+        self.ai = AIAdvisor(self.config, project_root=PROJECT_ROOT)
+        self.terminal = ExnessTerminal(self.config)
+        self.strategy = build_strategy(self.config, cache_path=cache_path)
+        self.engine = TradeEngine(
+            self.config,
+            self.state,
+            self.terminal,
+            self.journal,
+            self.voice,
+            on_price=self.strategy.on_price,
+            candle_count_fn=lambda: len(self.strategy.builder.candles),
+        )
+
+        self._lock_path = PROJECT_ROOT / LOCK_FILE
+        self._worker_thread: threading.Thread | None = None
+        self._shutdown_lock = threading.Lock()
+        self._panel: RiskPanel | None = None
+        self._reconnect_used = False
+        self._news_announced = False
+        self._balance_announced = False
+        self._open_pos_announced = False
+        self._last_heartbeat = 0.0
+        self._last_spread: float | None = None
+        self._last_signal_info: dict[str, Any] | None = None
+        self._last_positions: list[dict[str, Any]] = []
+        self._last_candle_count: int = len(self.strategy.builder.candles)
+        if hasattr(self.voice, "set_state_provider"):
+            self.voice.set_state_provider(self._build_voice_state)
+        if hasattr(self.voice, "set_trade_engine"):
+            self.voice.set_trade_engine(self.engine)
+        if hasattr(self.voice, "get_active_voice"):
+            self.state.set_selected_voice(self.voice.get_active_voice())
+
+    def _voice_event(self, event_type: str, summary: str, payload: dict[str, Any] | None = None) -> None:
+        fn = getattr(self.voice, "notify_event", None)
+        if callable(fn):
+            fn(event_type, summary, payload)
+        elif event_type in ("signal",):
+            self.voice.say(summary)
+
+    def _build_voice_state(self) -> dict[str, Any]:
+        """Builds a truthful real-time trading state snapshot for voice Q&A and narration."""
+        candles = list(getattr(getattr(self.strategy, "builder", None), "candles", []))
+        live_price = getattr(self.strategy, "last_price", None)
+        zones = list(getattr(self.strategy, "zones", []))
+        sup_levels = [round(z.half_wick, 2) for z in zones if z.kind == "support"][-3:]
+        res_levels = [round(z.half_wick, 2) for z in zones if z.kind == "resistance"][-3:]
+
+        higher_tfs: dict[str, dict[str, Any]] = {}
+        for tf_min, lbl in ((5, "5M"), (15, "15M"), (30, "30M"), (60, "1H")):
+            bars = aggregate_candles(candles, tf_min)
+            if bars:
+                b = bars[-1]
+                higher_tfs[lbl] = {"close": round(b.close, 2), "color": b.color, "bars": len(bars)}
+
+        active = getattr(self.engine, "active_trade", None)
+        open_trade_dict = None
+        if active is not None:
+            pnl_pts = None
+            if live_price is not None:
+                pnl_pts = round(
+                    (float(live_price) - active.entry) if active.side == "buy" else (active.entry - float(live_price)),
+                    2,
+                )
+            open_trade_dict = {
+                "side": active.side,
+                "entry": round(active.entry, 2),
+                "tp": round(active.tp, 2),
+                "sl": round(active.sl, 2),
+                "volume": active.volume,
+                "breakeven_on": active.breakeven_on,
+                "trailing_on": active.trailing_on,
+                "unrealized_points": pnl_pts,
+            }
+        elif self._last_positions:
+            p0 = self._last_positions[0]
+            raw_txt = str(p0.get("raw", ""))
+            low_txt = raw_txt.lower()
+            side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "open")
+            open_px = p0.get("open_price")
+            pnl_pts = None
+            if open_px is not None and live_price is not None and side_guess in ("buy", "sell"):
+                pnl_pts = round(
+                    (float(live_price) - float(open_px)) if side_guess == "buy" else (float(open_px) - float(live_price)),
+                    2,
+                )
+            open_trade_dict = {
+                "side": side_guess,
+                "entry": round(float(open_px), 2) if open_px is not None else None,
+                "has_tp": p0.get("has_tp"),
+                "has_sl": p0.get("has_sl"),
+                "unrealized_points": pnl_pts,
+                "raw": raw_txt[:120],
+            }
+
+        next_news = None
+        try:
+            now_local = datetime.now(self.news.local_tz)
+            nxt = self.news.next_event(now_local)
+            if nxt is not None:
+                mins_away = round((nxt.dt - now_local).total_seconds() / 60.0, 1)
+                next_news = {
+                    "title": nxt.title,
+                    "time": nxt.dt.strftime("%d %b %H:%M %Z"),
+                    "minutes_away": mins_away,
+                }
+        except Exception:
+            pass
+
+        nearest_sup_dist = round(abs(float(live_price) - sup_levels[-1]), 2) if (live_price is not None and sup_levels) else None
+        nearest_res_dist = round(abs(res_levels[-1] - float(live_price)), 2) if (live_price is not None and res_levels) else None
+
+        return {
+            "symbol": self.config.get("terminal", {}).get("symbol", "XAU/USD"),
+            "live_price": round(float(live_price), 2) if live_price is not None else None,
+            "spread": round(float(self._last_spread), 2) if self._last_spread is not None else None,
+            "macro_tf": getattr(self.strategy, "macro_tf", "1M"),
+            "bias": getattr(self.strategy, "bias", "range"),
+            "pattern_note": getattr(self.strategy, "pattern_note", ""),
+            "candle_count_m1": len(candles),
+            "recent_m1": [
+                {
+                    "o": round(c.open, 2),
+                    "h": round(c.high, 2),
+                    "l": round(c.low, 2),
+                    "c": round(c.close, 2),
+                    "col": c.color,
+                }
+                for c in candles[-5:]
+            ],
+            "higher_timeframes": higher_tfs,
+            "support_levels": sup_levels,
+            "resistance_levels": res_levels,
+            "nearest_support_distance": nearest_sup_dist,
+            "nearest_resistance_distance": nearest_res_dist,
+            "next_news": next_news,
+            "open_trade": open_trade_dict,
+            "last_signal": self._last_signal_info,
+            "agent_status": self.state.status,
+            "running": self.state.running,
+        }
+
+    def on_start(self) -> None:
+        if self.state.running or (self._worker_thread is not None and self._worker_thread.is_alive()):
+            return
+        self.state.clear_stop()
+        if hasattr(self.voice, "restart"):
+            self.voice.restart()
+        self._reconnect_used = False
+        self._news_announced = False
+        self._balance_announced = False
+        self._open_pos_announced = False
+        self._worker_thread = threading.Thread(target=self._run, daemon=True, name="qamar-loop")
+        self._worker_thread.start()
+
+    def _stop_voice_first(self) -> None:
+        """Stops all audio playback, TTS queues, mic, and child audio processes immediately."""
+        stop_fn = getattr(self.voice, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+                return
+            except Exception:
+                pass
+        stop_call = getattr(self.voice, "stop_call", None)
+        if callable(stop_call):
+            try:
+                stop_call()
+            except Exception:
+                pass
+        try:
+            from live_voice import terminate_audio_subprocesses
+
+            terminate_audio_subprocesses(timeout_s=0.35)
+        except Exception:
+            pass
+
+    def shutdown(self, *, close_panel: bool = False) -> None:
+        """Single unified shutdown sequence: stop flags -> audio/queue/children -> trading/lock."""
+        with self._shutdown_lock:
+            self.state.request_stop()
+            kill_audio_first = bool(self.config.get("safety", {}).get("kill_audio_first", True))
+            if kill_audio_first:
+                self._stop_voice_first()
+
+            timeout_s = max(0.2, float(self.config.get("safety", {}).get("shutdown_timeout_seconds", 1.0)))
+            worker = self._worker_thread
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=timeout_s)
+
+            if not kill_audio_first:
+                self._stop_voice_first()
+
+            if worker is None or not worker.is_alive() or worker is threading.current_thread():
+                try:
+                    self.terminal.close()
+                except Exception:
+                    pass
+                _drop_lock(self._lock_path)
+
+            self.state.set_running(False)
+            if not self.state.is_alert:
+                self.state.set_status("STOPPED")
+
+            if close_panel and self._panel is not None:
+                panel = self._panel
+                try:
+                    panel.root.after(0, panel._on_window_close)
+                except Exception:
+                    pass
+
+    def on_kill(self) -> None:
+        """KILL SWITCH / Ctrl+Shift+X / Panel close: silences audio instantly first (<1s)."""
+        self.state.request_stop()
+        self._stop_voice_first()
+        if not self.state.is_alert:
+            self.state.set_status("STOPPED (kill switch)" if self.state.running else "STOPPED")
+
+    def run_with_panel(self, *, auto_start: bool | None = None) -> None:
+        panel = RiskPanel(
+            self.config,
+            self.state,
+            on_start=self.on_start,
+            on_kill=self.on_kill,
+            news_filter=self.news,
+            auto_start=auto_start,
+            on_chat_send=getattr(self.voice, "submit_typed_message", None),
+            on_mic_change=getattr(self.voice, "set_mic_enabled", None),
+            on_voice_toggle=getattr(self.voice, "set_voice_enabled", None),
+            on_ptt_start=getattr(self.voice, "start_push_to_talk", None),
+            on_ptt_stop=getattr(self.voice, "stop_push_to_talk", None),
+            get_chat_history=getattr(self.voice, "get_chat_history", None),
+        )
+        self._panel = panel
+        if hasattr(self.voice, "add_chat_listener"):
+            self.voice.add_chat_listener(panel.push_chat_message)
+        exit_requested = threading.Event()
+
+        def _trigger_exit_shutdown() -> None:
+            exit_requested.set()
+            self.on_kill()
+
+        def _sig_handler(_sig: int, _frame: Any) -> None:
+            _trigger_exit_shutdown()
+
+        prev_handlers: dict[int, Any] = {}
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                try:
+                    prev_handlers[sig_num] = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _sig_handler)
+                except Exception:
+                    pass
+
+        # Periodic main-thread wakeup so Windows Ctrl+C / SIGBREAK closes Tk cleanly in <=100ms
+        def _sig_poll() -> None:
+            if exit_requested.is_set():
+                panel._on_window_close()
+                return
+            try:
+                panel.root.after(100, _sig_poll)
+            except Exception:
+                pass
+
+        try:
+            panel.root.after(100, _sig_poll)
+        except Exception:
+            pass
+
+        console_handler_ref = None
+        if os.name == "nt":
+            try:
+                HANDLER_ROUTINE = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+                @HANDLER_ROUTINE
+                def _win_ctrl_handler(ctrl_type: int) -> bool:
+                    # CTRL_C_EVENT(0), CTRL_BREAK_EVENT(1), CTRL_CLOSE_EVENT(2)
+                    if ctrl_type in (0, 1, 2, 5, 6):
+                        _trigger_exit_shutdown()
+                        return True
+                    return False
+
+                if ctypes.windll.kernel32.SetConsoleCtrlHandler(_win_ctrl_handler, True):
+                    console_handler_ref = _win_ctrl_handler
+            except Exception:
+                console_handler_ref = None
+
+        try:
+            panel.run()
+        finally:
+            self.shutdown(close_panel=False)
+            self._panel = None
+            if console_handler_ref is not None and os.name == "nt":
+                try:
+                    ctypes.windll.kernel32.SetConsoleCtrlHandler(console_handler_ref, False)
+                except Exception:
+                    pass
+            for sig_num, old_h in prev_handlers.items():
+                try:
+                    signal.signal(sig_num, old_h)
+                except Exception:
+                    pass
+
+    def _sleep_poll(self, seconds: float, *, collect_candles: bool = False, poll_step: float = 2.0) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        last_sample = 0.0
+        while not self.state.stop_requested and time.monotonic() < end:
+            if collect_candles and (time.monotonic() - last_sample) >= poll_step:
+                last_sample = time.monotonic()
+                try:
+                    p = self.terminal.get_mid_price()
+                    if p is not None:
+                        self.strategy.on_price(p)
+                except Exception:
+                    pass
+            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+
+    def _run(self) -> None:
+        if not _take_lock(self._lock_path, check_dead_pid=True):
+            msg = "Another Qamar agent is already running (agent.lock exists)."
+            self.state.set_status(msg, is_alert=True)
+            self.voice.say(msg)
+            return
+
+        self.state.set_running(True)
+        self._last_heartbeat = time.monotonic()
+        try:
+            self.state.set_status("Loading news calendar...")
+            self.news.refresh()
+
+            self.state.set_status("Opening Qamar browser...")
+            try:
+                self.terminal.start()
+            except (TerminalError, ControlNotFoundError) as exc:
+                self.state.set_status(str(exc), is_alert=True)
+                self.voice.say(str(exc))
+                return
+
+            strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
+            self.state.set_status(f"Running - {strat_name} (XAU/USD)")
+            if hasattr(self.voice, "start_call"):
+                self.voice.start_call()
+            self.voice.say(f"{self.config.get('agent_name', 'Qamar AI agent FX')} started.")
+            self._loop()
+        except Exception as exc:
+            traceback.print_exc()
+            self.state.set_status(f"Error: {exc}", is_alert=True)
+        finally:
+            self._shutdown()
+
+    def _handle_terminal_error(self, exc: Exception) -> bool:
+        """Reconnects once on terminal error; returns True to continue loop."""
+        if isinstance(exc, ControlNotFoundError):
+            self.state.set_status(str(exc), is_alert=True)
+            self.voice.say(str(exc))
+            return False
+
+        if not self._reconnect_used:
+            self._reconnect_used = True
+            self.state.set_status("Connection lost - reconnecting to Qamar browser...")
+            self.voice.say("Terminal connection lost, attempting to reconnect.")
+            try:
+                self.terminal.reconnect()
+                strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
+                self.state.set_status(f"Reconnected - {strat_name} (XAU/USD)")
+                return True
+            except Exception as rec_exc:
+                self.state.set_status(f"STOPPED - Reconnect failed: {rec_exc}", is_alert=True)
+                self.voice.say("Reconnect failed, stopping agent.")
+                return False
+
+        self.state.set_status(f"STOPPED - {exc}", is_alert=True)
+        self.voice.say(str(exc))
+        return False
+
+    def _loop(self) -> None:
+        trading = self.config.get("trading", {})
+        poll_s = float(trading.get("poll_seconds", 2))
+        cooldown_s = float(trading.get("trade_cooldown_seconds", 30))
+
+        while not self.state.stop_requested:
+            now_mono = time.monotonic()
+            if now_mono - self._last_heartbeat >= LOCK_HEARTBEAT_SECONDS:
+                _heartbeat_lock(self._lock_path)
+                self._last_heartbeat = now_mono
+
+            try:
+                mid_price = self.terminal.get_mid_price()
+                if mid_price is not None:
+                    self.strategy.on_price(mid_price)
+                    cur_cnt = len(self.strategy.builder.candles)
+                    if cur_cnt > self._last_candle_count:
+                        self._last_candle_count = cur_cnt
+                        last_c = self.strategy.builder.candles[-1]
+                        self._voice_event(
+                            "candle_closed",
+                            f"Nayi M1 candle {last_c.color} par close hui, close {last_c.close:.2f}.",
+                        )
+                    tol = float(getattr(self.strategy, "level_tolerance", 0.50))
+                    for z in reversed(list(getattr(self.strategy, "zones", []))):
+                        if abs(mid_price - z.half_wick) <= tol:
+                            self._voice_event(
+                                "level_touch",
+                                f"Gold {mid_price:.2f} par {z.kind} level {z.half_wick:.2f} ke qareeb aa gaya hai.",
+                                {"kind": z.kind, "level": z.half_wick},
+                            )
+                            break
+
+                positions = self.terminal.get_open_positions()
+                self._last_positions = list(positions or [])
+                if positions:
+                    missing_tp_sl = any(
+                        p.get("has_tp") is False or p.get("has_sl") is False for p in positions
+                    )
+                    if missing_tp_sl:
+                        msg = f"Open trade missing TP/SL ({len(positions)} open) - waiting before next trade."
+                    else:
+                        msg = f"{len(positions)} position open - waiting until close before next trade."
+                    self.state.set_status(msg)
+                    if not self._open_pos_announced:
+                        self.voice.say("A trade is already open. Waiting for it to close.")
+                        self._open_pos_announced = True
+                    self._sleep_poll(poll_s)
+                    continue
+                self._open_pos_announced = False
+
+                self.news.maybe_refresh()
+                if self.state.news_filter_on:
+                    blocked, resume_at, title = self.news.check()
+                    if blocked:
+                        resume_str = resume_at.strftime("%H:%M") if resume_at else "later"
+                        msg = f"Paused for news ({title}), resumes at {resume_str}"
+                        self.state.set_status(msg)
+                        if not self._news_announced:
+                            self.voice.say(f"Trading paused due to high impact news, resuming at {resume_str}")
+                            self._news_announced = True
+                        self._sleep_poll(poll_s)
+                        continue
+                    if self._news_announced:
+                        self.voice.say("News window ended, trading resumed.")
+                        self._news_announced = False
+
+                if self.engine.balance_below_point():
+                    msg = "Balance is below balance point - new trades paused."
+                    self.state.set_status(msg)
+                    if not self._balance_announced:
+                        self.voice.say(msg)
+                        self._balance_announced = True
+                    self._sleep_poll(poll_s)
+                    continue
+                self._balance_announced = False
+
+                if mid_price is None:
+                    self.state.set_status("Waiting for live price...")
+                    self._sleep_poll(poll_s)
+                    continue
+
+                spread_fn = getattr(self.terminal, "get_spread", None)
+                spread = spread_fn() if callable(spread_fn) else None
+                self._last_spread = spread
+                max_spread = float(trading.get("max_spread", 0.0) or 0.0)
+                if max_spread > 0 and spread is not None and spread > max_spread:
+                    self.state.set_status(
+                        f"Paused - high spread ({spread:.2f} > {max_spread:.2f})"
+                    )
+                    self._sleep_poll(poll_s)
+                    continue
+
+                signal_obj, reason = decide_entry(self.config, self.strategy, mid_price)
+                if self.state.ai_on:
+                    signal_obj, ai_meta = self.ai.evaluate(
+                        self.strategy, mid_price, signal_obj, spread=spread
+                    )
+                    if ai_meta.get("status") == "vetoed":
+                        self.journal.record(
+                            "ai_veto",
+                            confidence=ai_meta.get("confidence"),
+                            reason=ai_meta.get("reason"),
+                            price=mid_price,
+                        )
+                        self.state.set_status(
+                            f"Qamar AI veto ({ai_meta.get('confidence')}%) - {ai_meta.get('reason')}"
+                        )
+                        self._sleep_poll(poll_s)
+                        continue
+                    if signal_obj is not None:
+                        reason = signal_obj.reason
+
+                if signal_obj is None:
+                    ai_tag = (
+                        f" | {self.ai.last_summary}"
+                        if self.state.ai_on and self.ai.last_summary != "AI idle"
+                        else ""
+                    )
+                    self.state.set_status(f"Scanning ({self.strategy.summary_text()}{ai_tag})")
+                    self._sleep_poll(poll_s)
+                    continue
+
+                self._last_signal_info = {
+                    "side": signal_obj.side,
+                    "level": round(signal_obj.level_price, 2),
+                    "tp": round(signal_obj.tp, 2),
+                    "sl": round(signal_obj.sl, 2),
+                    "reason": reason,
+                }
+                self.journal.record(
+                    "signal",
+                    side=signal_obj.side,
+                    level_kind=signal_obj.level_kind,
+                    level_price=signal_obj.level_price,
+                    tp=signal_obj.tp,
+                    sl=signal_obj.sl,
+                    price=mid_price,
+                    reason=reason,
+                )
+                self._voice_event(
+                    "signal",
+                    f"{signal_obj.side} setup {signal_obj.level_price:.2f} par bana hai, TP {signal_obj.tp:.2f} aur SL {signal_obj.sl:.2f}.",
+                )
+
+                trade = self.engine.open_trade(
+                    signal_obj.side,
+                    reason=reason,
+                    tp=signal_obj.tp,
+                    sl=signal_obj.sl,
+                    swift_exit_candles=signal_obj.swift_exit_candles,
+                    stagnation_exit_candles=signal_obj.stagnation_exit_candles,
+                )
+                if trade is not None:
+                    result = self.engine.monitor_trade(trade)
+                    if self.state.stop_requested:
+                        break
+                    self.engine.on_trade_closed(result)
+                    self.state.set_status(
+                        f"Trade closed ({result}) - re-analyzing market in {int(cooldown_s)}s"
+                    )
+                    self._sleep_poll(cooldown_s, collect_candles=True, poll_step=poll_s)
+                else:
+                    self._sleep_poll(poll_s)
+            except (TerminalError, ControlNotFoundError) as exc:
+                if not self._handle_terminal_error(exc):
+                    break
+            except Exception as exc:
+                traceback.print_exc()
+                self.state.set_status(f"Loop warning: {exc}")
+                self._sleep_poll(poll_s)
+
+    def _shutdown(self) -> None:
+        self._stop_voice_first()
+        try:
+            self.terminal.close()
+        except Exception:
+            pass
+        _drop_lock(self._lock_path)
+        self.state.set_running(False)
+        if not self.state.is_alert:
+            self.state.set_status("STOPPED")
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = argv if argv is not None else sys.argv[1:]
+    auto_start: bool | None = False if "--no-auto-start" in args else None
+    Agent(cache_path=PROJECT_ROOT / "candles_cache.jsonl").run_with_panel(auto_start=auto_start)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    if args is None or "--no-force-exit" not in args:
+        # Ensure zero lingering Playwright/audio C-library threads keep python.exe alive after panel exit
+        os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

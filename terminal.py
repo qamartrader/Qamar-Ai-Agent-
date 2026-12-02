@@ -1,0 +1,842 @@
+"""Exness Web Terminal ke liye Playwright driver (Qamar browser + smart detection)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import time
+from typing import Any
+
+from playwright.sync_api import Browser, BrowserContext, Locator, Page, Playwright, sync_playwright
+
+_QAMAR_LINK = 9223
+LOCATE_TIMEOUT_MS = 3000
+LOCATE_RETRIES = 3
+LOCATE_RETRY_WAIT_S = 2
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+STEALTH_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+if (!window.chrome) { window.chrome = {}; }
+if (!window.chrome.runtime) { window.chrome.runtime = {}; }
+"""
+
+
+class TerminalError(Exception):
+    """Browser ya Exness terminal ke masle par exception."""
+
+
+class ControlNotFoundError(TerminalError):
+    """Jab koi zaroori button ya input field na pehchana jaye."""
+
+
+_BIDI_CHARS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _strip_bidi(text: str) -> str:
+    return _BIDI_CHARS_RE.sub("", text)
+
+
+def _parse_number(text: str | None) -> float | None:
+    """Text mein se comma hata kar pehla number nikalta hai; na mile to None."""
+    if not text:
+        return None
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", _strip_bidi(str(text)))
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+    if not match:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
+
+
+def _parse_all_numbers(text: str | None) -> list[float]:
+    """Text mein maujood tamam numbers ki list wapas karta hai."""
+    if not text:
+        return []
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", _strip_bidi(str(text)))
+    values: list[float] = []
+    for raw in re.findall(r"[-+]?\d+(?:\.\d+)?", cleaned):
+        try:
+            values.append(float(raw))
+        except ValueError:
+            continue
+    return values
+
+
+class ExnessTerminal:
+    """Qamar browser mein Exness Web Terminal ko DOM/role/text se chalata hai."""
+
+    is_live_terminal: bool = True
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        term_cfg = config.get("terminal", {})
+        self.url = str(term_cfg.get("url", "https://my.exness.market/webtrading/"))
+        self.symbol = str(term_cfg.get("symbol", "XAU/USD"))
+        self.symbol_key = self.symbol.split("/")[0].strip().upper() or "XAU"
+        raw_profile = str(term_cfg.get("browser_profile_dir", "qamar-browser"))
+        p = Path(raw_profile)
+        self.profile_dir = p if p.is_absolute() else PROJECT_ROOT / p
+
+        self._pw: Playwright | None = None
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
+        self._attached: bool = False
+
+    def _try_attach(self) -> bool:
+        """Pehle se chal rahe Qamar browser se judne ki koshish karta hai."""
+        if self._pw is None:
+            return False
+        endpoint = f"http://127.0.0.1:{_QAMAR_LINK}"
+        try:
+            browser = self._pw.chromium.connect_over_cdp(endpoint, timeout=5000)
+            if not browser.contexts:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                return False
+            self._browser = browser
+            self._context = browser.contexts[0]
+            self._attached = True
+            self._apply_stealth(self._context)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _apply_stealth(context: BrowserContext) -> None:
+        try:
+            context.add_init_script(STEALTH_INIT_SCRIPT)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _classify_launch_error(exc: Exception) -> TerminalError:
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("already", "in use", "lock", "singleton", "user data directory")):
+            return TerminalError(
+                "Qamar browser is already running - close the existing window and press START again."
+            )
+        if any(tok in msg for tok in ("not found", "executable", "failed to find", "cannot find", "channel")):
+            return TerminalError(
+                "Google Chrome not found - install Google Chrome first, then press START."
+            )
+        return TerminalError(f"Could not launch Qamar browser: {exc}")
+
+    def _select_or_open_page(self) -> Page:
+        if self._context is None:
+            raise TerminalError("Browser context is not ready.")
+        target_part = "my.exness.market/webtrading"
+        for page in self._context.pages:
+            try:
+                if target_part in (page.url or "").lower():
+                    page.bring_to_front()
+                    return page
+            except Exception:
+                continue
+
+        blank_page: Page | None = None
+        for page in self._context.pages:
+            try:
+                if (page.url or "").strip().lower() in ("", "about:blank"):
+                    blank_page = page
+                    break
+            except Exception:
+                continue
+
+        page = blank_page if blank_page is not None else self._context.new_page()
+        page.bring_to_front()
+        page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
+        return page
+
+    def _set_tab_title(self) -> None:
+        if self._page is None:
+            return
+        try:
+            self._page.evaluate("document.title = 'Qamar browser - XAU/USD'")
+        except Exception:
+            pass
+
+    def start(self) -> None:
+        """Qamar browser kholta ya attach karta hai aur Exness terminal tayyar karta hai."""
+        self.close()
+        self._pw = sync_playwright().start()
+        try:
+            if not self._try_attach():
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    self._context = self._pw.chromium.launch_persistent_context(
+                        user_data_dir=str(self.profile_dir),
+                        channel="chrome",
+                        headless=False,
+                        viewport={"width": 1600, "height": 900},
+                        args=[
+                            "--disable-blink-features=AutomationControlled",
+                            f"--remote-debugging-port={_QAMAR_LINK}",
+                        ],
+                    )
+                    self._attached = False
+                except Exception as exc:
+                    raise self._classify_launch_error(exc) from exc
+                self._apply_stealth(self._context)
+
+            self._page = self._select_or_open_page()
+            self.wait_for_terminal(timeout_s=60)
+            self._wait_for_portfolio_and_expand()
+            self._set_tab_title()
+        except Exception:
+            self.close()
+            raise
+
+    def _verification_page_visible(self) -> bool:
+        if self._page is None:
+            return False
+        try:
+            body = self._page.locator("body").inner_text(timeout=2000).lower()
+        except Exception:
+            return False
+        return any(
+            phrase in body
+            for phrase in ("security verification", "just a moment", "verify you are human")
+        )
+
+    def wait_for_terminal(self, timeout_s: int = 60) -> None:
+        """Terminal par Buy aur Sell dono buttons aane ka intezaar karta hai."""
+        self._require_page()
+        deadline = time.monotonic() + timeout_s
+        saw_verification = False
+
+        while True:
+            if self._verification_page_visible():
+                saw_verification = True
+            try:
+                self.find_trade_button("buy", retries=1)
+                self.find_trade_button("sell", retries=1)
+                return
+            except ControlNotFoundError:
+                pass
+
+            if time.monotonic() >= deadline:
+                if saw_verification or self._verification_page_visible():
+                    raise TerminalError(
+                        "Exness verification is waiting - complete verification in Qamar browser, then press START."
+                    )
+                raise TerminalError(
+                    "Please log into Exness inside Qamar browser, then press START again."
+                )
+            time.sleep(3)
+
+    def reconnect(self) -> None:
+        """Browser crash/disconnect par sirf ek dafa dobara judne ki koshish."""
+        self.close()
+        self.start()
+
+    def close(self) -> None:
+        """Attached ho to sirf rabta todta hai; khud khola ho to browser band karta hai."""
+        try:
+            if self._attached:
+                if self._browser is not None:
+                    try:
+                        self._browser.close()
+                    except Exception:
+                        pass
+            else:
+                if self._context is not None:
+                    try:
+                        self._context.close()
+                    except Exception:
+                        pass
+        finally:
+            self._browser = None
+            self._context = None
+            self._page = None
+            self._attached = False
+            if self._pw is not None:
+                try:
+                    self._pw.stop()
+                except Exception:
+                    pass
+                self._pw = None
+
+    def _require_page(self) -> Page:
+        if self._page is None:
+            raise TerminalError("Terminal page is not open.")
+        try:
+            if self._page.is_closed():
+                raise TerminalError("Qamar browser terminal tab was closed.")
+        except TerminalError:
+            raise
+        except Exception as exc:
+            raise TerminalError(f"Terminal connection lost: {exc}") from exc
+        return self._page
+
+    def _trade_button_strategies(self, page: Page, side: str) -> list[Locator]:
+        pattern = re.compile(rf"\b{re.escape(side)}\b", re.IGNORECASE)
+        cap = side.capitalize()
+        return [
+            page.locator(f"[data-test='order-button-{side}']"),
+            page.get_by_role("button", name=pattern),
+            page.locator("button", has_text=pattern),
+            page.locator(f"text={cap}"),
+        ]
+
+    def find_trade_button(self, side: str, *, retries: int = LOCATE_RETRIES) -> Locator:
+        """Har action se pehle Buy/Sell button ko fresh dhoondhta aur price tasdeeq karta hai."""
+        page = self._require_page()
+        side_clean = side.strip().lower()
+        if side_clean not in ("buy", "sell"):
+            raise ValueError(f"Invalid side: {side}")
+
+        for attempt in range(max(1, retries)):
+            for strategy in self._trade_button_strategies(page, side_clean):
+                try:
+                    strategy.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+                    text = strategy.inner_text(timeout=LOCATE_TIMEOUT_MS)
+                    low = text.lower()
+                    if any(skip in low for skip in ("confirm", "cancel", "place order")):
+                        continue
+                    price_val = _parse_number(text)
+                    if side_clean in low and price_val is not None and price_val >= 100.0:
+                        return strategy
+                except Exception:
+                    continue
+            if attempt < retries - 1:
+                time.sleep(LOCATE_RETRY_WAIT_S)
+
+        raise ControlNotFoundError(f"STOPPED - {side_clean.capitalize()} button not found.")
+
+    def _label_input_strategies(self, page: Page, label: str) -> list[Locator]:
+        pattern = re.compile(re.escape(label), re.IGNORECASE)
+        lower = label.lower()
+        xpath_label_following = (
+            "xpath=//label[contains(translate(normalize-space(.), "
+            "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+            f"'{lower}')]/following::input[1]"
+        )
+        xpath_any_following = (
+            "xpath=//*[contains(translate(normalize-space(.), "
+            "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+            f"'{lower}')]/following::input[1]"
+        )
+        strategies = [
+            page.get_by_label(pattern),
+            page.locator(xpath_label_following),
+            page.locator(xpath_any_following),
+            page.locator("div, label, section, fieldset", has_text=pattern).locator("input"),
+        ]
+        data_test_map = {
+            "volume": "[data-test='order-panel-volume-input'] input",
+            "lots": "[data-test='order-panel-volume-input'] input",
+            "take profit": "[data-test='order-panel-tp-input'] input",
+            "tp": "[data-test='order-panel-tp-input'] input",
+            "stop loss": "[data-test='order-panel-sl-input'] input",
+            "sl": "[data-test='order-panel-sl-input'] input",
+        }
+        if lower in data_test_map:
+            strategies.insert(2, page.locator(data_test_map[lower]))
+        return strategies
+
+    def _find_input_near_label(self, label: str, *, retries: int = LOCATE_RETRIES) -> Locator:
+        """Volume / TP / SL ke liye label ke paas wala input field fresh dhoondhta hai."""
+        page = self._require_page()
+        for attempt in range(max(1, retries)):
+            for strategy in self._label_input_strategies(page, label):
+                try:
+                    strategy.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+                    return strategy
+                except Exception:
+                    continue
+            if attempt < retries - 1:
+                time.sleep(LOCATE_RETRY_WAIT_S)
+        raise ControlNotFoundError(f"{label} input field not found.")
+
+    def _find_first_available_input(self, labels: list[str]) -> Locator:
+        last_err: Exception | None = None
+        for idx, lbl in enumerate(labels):
+            try:
+                retries = LOCATE_RETRIES if idx == 0 else 1
+                return self._find_input_near_label(lbl, retries=retries)
+            except ControlNotFoundError as exc:
+                last_err = exc
+        raise ControlNotFoundError(str(last_err or f"Input not found: {labels}"))
+
+    def get_prices(self) -> tuple[float | None, float | None]:
+        """Buy aur Sell buttons ke text se live prices parhta hai."""
+        self._require_page()
+        try:
+            buy_btn = self.find_trade_button("buy", retries=1)
+            sell_btn = self.find_trade_button("sell", retries=1)
+            buy_val = _parse_number(buy_btn.inner_text(timeout=LOCATE_TIMEOUT_MS))
+            sell_val = _parse_number(sell_btn.inner_text(timeout=LOCATE_TIMEOUT_MS))
+        except ControlNotFoundError:
+            return None, None
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(tok in msg for tok in ("closed", "target", "browser", "crashed", "disconnected")):
+                raise TerminalError(f"Terminal rabta toot gaya: {exc}") from exc
+            return None, None
+
+        if buy_val is None or sell_val is None:
+            return None, None
+        return buy_val, sell_val
+
+    def get_mid_price(self) -> float | None:
+        buy_val, sell_val = self.get_prices()
+        if buy_val is None or sell_val is None:
+            return None
+        return (buy_val + sell_val) / 2.0
+
+    def get_spread(self) -> float | None:
+        """Returns live bid/ask price spread (broker execution offset)."""
+        buy_val, sell_val = self.get_prices()
+        if buy_val is None or sell_val is None:
+            return None
+        return round(abs(buy_val - sell_val), 4)
+
+    def get_balance(self) -> float | None:
+        """Page par Balance wali patti se current balance nikalta hai; na mile to None."""
+        page = self._require_page()
+        try:
+            body_text = page.locator("body").inner_text(timeout=2000)
+        except Exception:
+            return None
+        cleaned = re.sub(r"(?<=\d),(?=\d)", "", _strip_bidi(body_text))
+        match = re.search(
+            r"balance\s*[:\-\s]*(?:\$|usd)?\s*(\d+(?:\.\d+)?)",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        try:
+            return float(match.group(1))
+        except ValueError:
+            return None
+
+    def _read_row_text(self, row: Locator) -> str:
+        try:
+            txt = row.inner_text(timeout=1500)
+            if txt and txt.strip():
+                return txt
+        except Exception:
+            pass
+        try:
+            return row.text_content(timeout=1500) or ""
+        except Exception:
+            return ""
+
+    def _dismiss_modify_popup_if_open(self, page: Page) -> None:
+        close_btn = page.locator("[data-test='order-modify-close-button']")
+        try:
+            if close_btn.count() > 0 and close_btn.first.is_visible():
+                close_btn.first.click(timeout=1500)
+                time.sleep(0.3)
+        except Exception:
+            pass
+
+        custom_dlg = page.locator("[data-test='custom-dialog']")
+        try:
+            if custom_dlg.count() > 0 and custom_dlg.first.is_visible():
+                dont_show = custom_dlg.first.locator("text=/don.t show again/i")
+                if dont_show.count() > 0 and dont_show.first.is_visible():
+                    dont_show.first.click(timeout=1000)
+                    time.sleep(0.2)
+                for btn_pat in (r"^No$", r"^Close$", r"^Cancel$", r"^OK$"):
+                    btn = custom_dlg.first.get_by_role(
+                        "button", name=re.compile(btn_pat, re.IGNORECASE)
+                    )
+                    if btn.count() > 0 and btn.first.is_visible():
+                        btn.first.click(timeout=1500)
+                        time.sleep(0.3)
+                        break
+        except Exception:
+            pass
+
+    def _wait_for_portfolio_and_expand(self, timeout_s: float = 6.0) -> None:
+        if self._page is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        open_tab = self._page.locator("[data-test='portfolio_tabs_open']")
+        while time.monotonic() < deadline:
+            try:
+                if open_tab.count() > 0:
+                    self._ensure_open_tab_visible(self._page)
+                    return
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    def _ensure_open_tab_visible(self, page: Page) -> None:
+        panel_open = page.locator("[id$='-panel-open']")
+        open_tab = page.locator("[data-test='portfolio_tabs_open']")
+        try:
+            if open_tab.count() > 0:
+                panel_visible = panel_open.count() > 0 and panel_open.first.is_visible()
+                selected = open_tab.first.get_attribute("aria-selected") == "true"
+                if not panel_visible or not selected:
+                    open_tab.first.click(timeout=LOCATE_TIMEOUT_MS)
+                    time.sleep(0.4)
+            ungroup_opt = page.locator(
+                "[data-test='portfolio-widget'] [data-test='options-switcher'] [data-test='option-2']"
+            )
+            if ungroup_opt.count() > 0 and ungroup_opt.first.get_attribute("aria-checked") != "true":
+                ungroup_opt.first.click(timeout=LOCATE_TIMEOUT_MS)
+                time.sleep(0.4)
+        except Exception:
+            pass
+
+    def _first_exness_open_row(self, page: Page) -> Locator | None:
+        rows = page.locator(
+            "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])"
+        )
+        try:
+            count = rows.count()
+            for idx in range(count):
+                row = rows.nth(idx)
+                row_text = self._read_row_text(row)
+                if self.symbol_key in row_text.upper():
+                    return row
+        except Exception:
+            return None
+        return None
+
+    def get_open_positions(self) -> list[dict[str, Any]]:
+        """Exness Open panel aur standard table rows mein se XAU open positions parhta hai."""
+        page = self._require_page()
+        positions: list[dict[str, Any]] = []
+        try:
+            self._ensure_open_tab_visible(page)
+            for selector in (
+                "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])",
+                "[id$='-panel-open'] [data-test^='portfolio_list_group_row_']",
+            ):
+                exness_rows = page.locator(selector)
+                ex_count = exness_rows.count()
+                for idx in range(ex_count):
+                    row = exness_rows.nth(idx)
+                    row_text = self._read_row_text(row)
+                    if self.symbol_key not in row_text.upper():
+                        continue
+                    nums = _parse_all_numbers(row_text)
+                    open_price = None
+                    try:
+                        op_cell = row.locator("[data-test='openPrice']")
+                        if op_cell.count() > 0:
+                            open_price = _parse_number(self._read_row_text(op_cell.first))
+                    except Exception:
+                        pass
+                    if open_price is not None:
+                        nums = [open_price] + [n for n in nums if n != open_price]
+                    has_tp = True
+                    has_sl = True
+                    tp_price = None
+                    sl_price = None
+                    try:
+                        tp_cell = row.locator("[data-test='tp']")
+                        sl_cell = row.locator("[data-test='sl']")
+                        if tp_cell.count() > 0:
+                            tp_price = _parse_number(self._read_row_text(tp_cell.first))
+                            has_tp = tp_price is not None
+                        if sl_cell.count() > 0:
+                            sl_price = _parse_number(self._read_row_text(sl_cell.first))
+                            has_sl = sl_price is not None
+                    except Exception:
+                        pass
+                    positions.append(
+                        {
+                            "raw": _strip_bidi(row_text).strip(),
+                            "numbers": nums,
+                            "open_price": open_price,
+                            "has_tp": has_tp,
+                            "has_sl": has_sl,
+                            "tp_price": tp_price,
+                            "sl_price": sl_price,
+                        }
+                    )
+                if positions:
+                    return positions
+
+            try:
+                badge = page.locator("[data-test='portfolio_tabs_open_badge']")
+                if badge.count() > 0:
+                    badge_num = _parse_number(self._read_row_text(badge.first))
+                    no_orders = page.locator("[id$='-panel-open'] [data-test='portfolio_no_orders']")
+                    no_orders_vis = no_orders.count() > 0 and no_orders.first.is_visible()
+                    if badge_num is not None and badge_num >= 1 and not no_orders_vis:
+                        time.sleep(0.5)
+                        self._ensure_open_tab_visible(page)
+                        retry_rows = page.locator(
+                            "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])"
+                        )
+                        if retry_rows.count() == 0:
+                            return [{"raw": f"{self.symbol} open ({int(badge_num)})", "numbers": [], "has_tp": False, "has_sl": False}]
+                        for r_idx in range(retry_rows.count()):
+                            r_txt = self._read_row_text(retry_rows.nth(r_idx))
+                            if self.symbol_key in r_txt.upper():
+                                positions.append({"raw": _strip_bidi(r_txt).strip(), "numbers": _parse_all_numbers(r_txt)})
+                        if positions:
+                            return positions
+            except Exception:
+                pass
+
+            rows = page.locator("table tbody tr")
+            count = rows.count()
+            for idx in range(count):
+                row_text = rows.nth(idx).inner_text(timeout=1500)
+                if self.symbol_key in row_text.upper():
+                    positions.append(
+                        {
+                            "raw": _strip_bidi(row_text).strip(),
+                            "numbers": _parse_all_numbers(row_text),
+                        }
+                    )
+        except Exception:
+            return []
+        return positions
+
+    def _fill_and_verify(
+        self,
+        field: Locator,
+        target: float,
+        fmt: str,
+        tolerance: float,
+        name: str,
+        *,
+        press_enter: bool = True,
+    ) -> None:
+        formatted = format(target, fmt)
+        field.click(timeout=LOCATE_TIMEOUT_MS)
+        field.fill("")
+        field.fill(formatted)
+        if press_enter:
+            try:
+                field.press("Tab")
+            except Exception:
+                pass
+        time.sleep(0.4)
+        actual_raw = field.input_value(timeout=LOCATE_TIMEOUT_MS)
+        actual = _parse_number(actual_raw)
+        if actual is None or abs(actual - target) > tolerance:
+            raise TerminalError(
+                f"{name} verification failed: wrote {formatted}, read {actual_raw!r}"
+            )
+
+    def set_volume(self, lots: float) -> None:
+        """Volume field bhar kar parh kar tasdeeq karta hai (farq <= 0.001)."""
+        field = self._find_first_available_input(["Volume", "Lots"])
+        self._fill_and_verify(field, lots, ".2f", 0.001, "Volume")
+
+    def click_trade_button(self, side: str) -> None:
+        """Fresh Buy/Sell button par ek hi click aur optional confirmation dialog check."""
+        page = self._require_page()
+        stale_cancel = page.locator("[data-test='order-panel-XAUUSD'] button:has-text('Cancel')")
+        try:
+            if stale_cancel.count() > 0 and stale_cancel.first.is_visible():
+                stale_cancel.first.click(timeout=1500)
+                time.sleep(0.3)
+        except Exception:
+            pass
+
+        btn = self.find_trade_button(side)
+        btn.click(timeout=LOCATE_TIMEOUT_MS)
+        time.sleep(0.8)
+
+        confirm_pattern = re.compile(r"(confirm|place order)", re.IGNORECASE)
+        for strategy in (
+            page.locator("[data-test='order-panel-confirmation']"),
+            page.get_by_role("button", name=confirm_pattern),
+            page.locator("button", has_text=confirm_pattern),
+        ):
+            try:
+                strategy.wait_for(state="visible", timeout=2000)
+                strategy.click(timeout=LOCATE_TIMEOUT_MS)
+                time.sleep(0.5)
+                break
+            except Exception:
+                continue
+
+    def _modify_exness_open_row(
+        self, page: Page, row: Locator, tp: float | None, sl: float | None
+    ) -> None:
+        self._dismiss_modify_popup_if_open(page)
+        mod_btn = row.locator("[data-test='portfolio-order-modify-btn']")
+        if mod_btn.count() > 0 and mod_btn.first.is_visible():
+            mod_btn.first.click(timeout=LOCATE_TIMEOUT_MS)
+        else:
+            row.locator("[data-test='tp'] button, [data-test='sl'] button").first.click(
+                timeout=LOCATE_TIMEOUT_MS
+            )
+
+        popup = page.locator("[data-test='order-modify-popup']")
+        try:
+            popup.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+        except Exception as exc:
+            raise TerminalError("Exness Modify Position popup did not open.") from exc
+
+        try:
+            if tp is not None:
+                tp_inp = popup.locator("[data-test='modify-desktop-tp'] input")
+                tp_inp.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+                self._fill_and_verify(tp_inp, tp, ".2f", 0.01, "Take Profit", press_enter=False)
+            if sl is not None:
+                sl_inp = popup.locator("[data-test='modify-desktop-sl'] input")
+                sl_inp.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+                self._fill_and_verify(sl_inp, sl, ".2f", 0.01, "Stop Loss", press_enter=False)
+
+            apply_btn = popup.locator("[data-test='order-modify-desktop-apply-button'] button")
+            if apply_btn.count() == 0:
+                apply_btn = popup.get_by_role(
+                    "button", name=re.compile(r"modify position|save|apply", re.IGNORECASE)
+                )
+            apply_btn.first.click(timeout=LOCATE_TIMEOUT_MS)
+            try:
+                popup.wait_for(state="hidden", timeout=LOCATE_TIMEOUT_MS)
+            except Exception as exc:
+                raise TerminalError("Exness rejected the TP/SL modification.") from exc
+            time.sleep(0.4)
+            self._dismiss_modify_popup_if_open(page)
+            if tp is not None:
+                tp_cell = row.locator("[data-test='tp']")
+                if tp_cell.count() > 0 and _parse_number(self._read_row_text(tp_cell.first)) is None:
+                    raise TerminalError("Take Profit did not update on the open row.")
+            if sl is not None:
+                sl_cell = row.locator("[data-test='sl']")
+                if sl_cell.count() > 0 and _parse_number(self._read_row_text(sl_cell.first)) is None:
+                    raise TerminalError("Stop Loss did not update on the open row.")
+        except TerminalError:
+            self._dismiss_modify_popup_if_open(page)
+            raise
+        except Exception as exc:
+            self._dismiss_modify_popup_if_open(page)
+            raise TerminalError(f"Exness position modify failed: {exc}") from exc
+
+    def set_tp_sl(self, tp: float, sl: float) -> None:
+        """Khuli trade par TP/SL set karta hai (Exness Modify popup ya fallback fields)."""
+        page = self._require_page()
+        self._ensure_open_tab_visible(page)
+        exness_row = self._first_exness_open_row(page)
+        if exness_row is not None:
+            self._modify_exness_open_row(page, exness_row, tp=tp, sl=sl)
+            return
+
+        tp_field = self._find_first_available_input(["Take Profit", "TP"])
+        self._fill_and_verify(tp_field, tp, ".2f", 0.01, "Take Profit", press_enter=False)
+        sl_field = self._find_first_available_input(["Stop Loss", "SL"])
+        self._fill_and_verify(sl_field, sl, ".2f", 0.01, "Stop Loss")
+
+    def modify_position_sl(self, new_sl: float) -> None:
+        """Trailing ke liye XAU wali pehli open position par Stop Loss update karta hai."""
+        page = self._require_page()
+        self._dismiss_modify_popup_if_open(page)
+        self._ensure_open_tab_visible(page)
+        exness_row = self._first_exness_open_row(page)
+        if exness_row is not None:
+            self._modify_exness_open_row(page, exness_row, tp=None, sl=new_sl)
+            return
+
+    def modify_position_tp(self, new_tp: float) -> None:
+        """User ki ijazat ke baad XAU wali pehli open position par Take Profit update karta hai."""
+        page = self._require_page()
+        self._dismiss_modify_popup_if_open(page)
+        self._ensure_open_tab_visible(page)
+        exness_row = self._first_exness_open_row(page)
+        if exness_row is not None:
+            self._modify_exness_open_row(page, exness_row, tp=new_tp, sl=None)
+            return
+        tp_field = self._find_first_available_input(["Take Profit", "TP"])
+        self._fill_and_verify(tp_field, new_tp, ".2f", 0.01, "Take Profit")
+
+        rows = page.locator("table tbody tr")
+        count = rows.count()
+        target_row: Locator | None = None
+        for idx in range(count):
+            row = rows.nth(idx)
+            if self.symbol_key in row.inner_text(timeout=1500).upper():
+                target_row = row
+                break
+        if target_row is None:
+            raise TerminalError("No open XAU position found for trailing SL.")
+
+        target_row.click(timeout=LOCATE_TIMEOUT_MS)
+        time.sleep(0.5)
+        sl_field = self._find_first_available_input(["Stop Loss", "SL"])
+        self._fill_and_verify(sl_field, new_sl, ".2f", 0.01, "Trailing SL")
+
+        save_pattern = re.compile(r"(modify|save|apply|confirm|update)", re.IGNORECASE)
+        for strategy in (
+            page.get_by_role("button", name=save_pattern),
+            page.locator("button", has_text=save_pattern),
+        ):
+            try:
+                strategy.wait_for(state="visible", timeout=1500)
+                strategy.click(timeout=LOCATE_TIMEOUT_MS)
+                time.sleep(0.5)
+                break
+            except Exception:
+                continue
+
+    def close_first_position(self) -> bool:
+        """Emergency close: pehli XAU position row par close button dabata hai."""
+        page = self._require_page()
+        try:
+            self._dismiss_modify_popup_if_open(page)
+            self._ensure_open_tab_visible(page)
+            exness_row = self._first_exness_open_row(page)
+            if exness_row is not None:
+                close_btn = exness_row.locator("[data-test='portfolio-order-close-btn']")
+                close_btn.wait_for(state="visible", timeout=2500)
+                close_btn.click(timeout=2500)
+                time.sleep(0.6)
+                confirm_btn = page.get_by_role(
+                    "button", name=re.compile(r"confirm|close position", re.IGNORECASE)
+                )
+                try:
+                    confirm_btn.wait_for(state="visible", timeout=1500)
+                    confirm_btn.click(timeout=1500)
+                    time.sleep(0.5)
+                except Exception:
+                    pass
+                return True
+
+            rows = page.locator("table tbody tr")
+            count = rows.count()
+            for idx in range(count):
+                row = rows.nth(idx)
+                if self.symbol_key not in row.inner_text(timeout=1500).upper():
+                    continue
+                close_pattern = re.compile(r"^(close|x|×)$|close", re.IGNORECASE)
+                for candidate in (
+                    row.get_by_role("button", name=close_pattern),
+                    row.locator("button", has_text=close_pattern),
+                    row.locator("[aria-label*='close' i], [title*='close' i]"),
+                ):
+                    try:
+                        candidate.wait_for(state="visible", timeout=2000)
+                        candidate.click(timeout=2000)
+                        time.sleep(0.5)
+                        confirm_btn = page.get_by_role(
+                            "button", name=re.compile(r"confirm|close", re.IGNORECASE)
+                        )
+                        try:
+                            confirm_btn.wait_for(state="visible", timeout=1500)
+                            confirm_btn.click(timeout=1500)
+                        except Exception:
+                            pass
+                        return True
+                    except Exception:
+                        continue
+            return False
+        except Exception:
+            return False
+
+    def screenshot(self, path: str | Path) -> None:
+        """Ghalti par screenshot leta hai; fail ho to khamoshi se aage barhta hai."""
+        try:
+            if self._page is not None and not self._page.is_closed():
+                self._page.screenshot(path=str(path))
+        except Exception:
+            pass

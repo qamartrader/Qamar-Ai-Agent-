@@ -1,0 +1,3154 @@
+"""Bina browser ke chalne wale logic aur file-rule tests (Qamar AI agent FX)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import agent  # noqa: E402
+from config_loader import DEFAULT_CONFIG, load_config  # noqa: E402
+from journal import Journal  # noqa: E402
+from news_filter import NewsEvent, NewsFilter  # noqa: E402
+from state import AgentState  # noqa: E402
+from strategy import (  # noqa: E402
+    Candle,
+    CandleBuilder,
+    DualZone,
+    LiquidityTrapStrategy,
+    SameLevelStrategy,
+    WickTrendline,
+    aggregate_candles,
+    build_strategy,
+    detect_dual_zones,
+    detect_levels,
+    detect_liquidity_trap_signal,
+    detect_macro_bias,
+    detect_trap_signal,
+    detect_wick_trendlines,
+    is_fflc_chop,
+)
+from terminal import ControlNotFoundError, TerminalError, _parse_all_numbers, _parse_number  # noqa: E402
+from trade_engine import (  # noqa: E402
+    Trade,
+    TradeEngine,
+    compute_tp_sl,
+    profit_pct_of_target,
+    trailing_lock_price,
+)
+
+
+class FakeVoice:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def say(self, text: str) -> None:
+        self.messages.append(text)
+
+
+class FakeTerminal:
+    def __init__(self) -> None:
+        self.volume_set: float | None = None
+        self.clicked_sides: list[str] = []
+        self.positions: list[dict] = []
+        self.mid_prices: list[float | None] = []
+        self.balance: float | None = 100.0
+        self.tp_sl_calls: list[tuple[float, float]] = []
+        self.modified_sls: list[float] = []
+        self.screenshots: list[str] = []
+        self.closed_calls: int = 0
+
+        self.fail_volume: bool = False
+        self.fail_click: bool = False
+        self.fail_tp_sl: bool = False
+        self.fail_modify_sl: bool = False
+        self.close_succeeds: bool = True
+
+    def set_volume(self, lots: float) -> None:
+        if self.fail_volume:
+            raise TerminalError("Volume field error")
+        self.volume_set = lots
+
+    def click_trade_button(self, side: str) -> None:
+        if self.fail_click:
+            raise ControlNotFoundError(f"{side} button nahi mila")
+        self.clicked_sides.append(side)
+
+    def get_open_positions(self) -> list[dict]:
+        return list(self.positions)
+
+    def get_mid_price(self) -> float | None:
+        if not self.mid_prices:
+            return None
+        if len(self.mid_prices) == 1:
+            return self.mid_prices[0]
+        return self.mid_prices.pop(0)
+
+    def set_tp_sl(self, tp: float, sl: float) -> None:
+        if self.fail_tp_sl:
+            raise TerminalError("TP/SL field nahi mila")
+        self.tp_sl_calls.append((tp, sl))
+
+    def modify_position_sl(self, new_sl: float) -> None:
+        if self.fail_modify_sl:
+            raise TerminalError("Modify SL fail")
+        self.modified_sls.append(new_sl)
+
+    def close_first_position(self) -> bool:
+        self.closed_calls += 1
+        return self.close_succeeds
+
+    def screenshot(self, path: str) -> None:
+        self.screenshots.append(str(path))
+
+    def get_balance(self) -> float | None:
+        return self.balance
+
+
+def _base_config() -> dict:
+    return load_config(PROJECT_ROOT / "config.yaml")
+
+
+# ---------------------------------------------------------------------------
+# 1. Trade Math Tests
+# ---------------------------------------------------------------------------
+
+def test_compute_tp_sl_buy() -> None:
+    tp, sl = compute_tp_sl("buy", 3675.10, 5.0, 3.0)
+    assert tp == 3680.10 and sl == 3672.10
+
+
+def test_compute_tp_sl_sell() -> None:
+    tp, sl = compute_tp_sl("sell", 3675.10, 5.0, 3.0)
+    assert tp == 3670.10 and sl == 3678.10
+
+
+def test_compute_tp_sl_invalid_side() -> None:
+    try:
+        compute_tp_sl("hold", 3675.10, 5.0, 3.0)
+        raise AssertionError("Expected ValueError")
+    except ValueError:
+        pass
+
+
+def test_profit_pct_buy_stages() -> None:
+    assert abs(profit_pct_of_target("buy", 3675.10, 3680.10, 3675.10) - 0.0) < 1e-6
+    assert abs(profit_pct_of_target("buy", 3675.10, 3680.10, 3677.60) - 0.50) < 1e-6
+    assert abs(profit_pct_of_target("buy", 3675.10, 3680.10, 3680.10) - 1.0) < 1e-6
+    assert profit_pct_of_target("buy", 3675.10, 3680.10, 3674.10) < 0
+
+
+def test_profit_pct_sell_stages() -> None:
+    assert abs(profit_pct_of_target("sell", 3675.10, 3670.10, 3675.10) - 0.0) < 1e-6
+    assert abs(profit_pct_of_target("sell", 3675.10, 3670.10, 3672.60) - 0.50) < 1e-6
+    assert abs(profit_pct_of_target("sell", 3675.10, 3670.10, 3670.10) - 1.0) < 1e-6
+
+
+def test_profit_pct_zero_target() -> None:
+    assert profit_pct_of_target("buy", 3675.0, 3675.0, 3677.0) == 0.0
+
+
+def test_trailing_lock_price_buy() -> None:
+    assert trailing_lock_price("buy", 3675.10, 3680.10, 0.30) == 3676.60
+
+
+def test_trailing_lock_price_sell() -> None:
+    assert trailing_lock_price("sell", 3675.10, 3670.10, 0.30) == 3673.60
+
+
+# ---------------------------------------------------------------------------
+# 2. Price & Number Parsing Tests
+# ---------------------------------------------------------------------------
+
+def test_parse_number_comma_price() -> None:
+    assert _parse_number("3,674.90") == 3674.90
+    assert _parse_number("\u20663,628.95\u2069") == 3628.95
+
+
+def test_parse_number_button_label() -> None:
+    assert _parse_number("Buy 3,675.10") == 3675.10
+
+
+def test_parse_number_empty_and_none() -> None:
+    assert _parse_number("") is None
+    assert _parse_number(None) is None
+
+
+def test_parse_number_text_without_digits() -> None:
+    assert _parse_number("Sell Gold XAU/USD") is None
+
+
+def test_parse_all_numbers_position_row() -> None:
+    nums = _parse_all_numbers("XAU/USD Buy 0.01 3,675.10 3,680.10 3,672.10 +2.50")
+    assert 3675.10 in nums and 0.01 in nums and 2.50 in nums
+
+
+# ---------------------------------------------------------------------------
+# 3. News Filter Tests
+# ---------------------------------------------------------------------------
+
+def test_news_filter_filters_only_usd_high() -> None:
+    cfg = _base_config()
+    karachi = ZoneInfo("Asia/Karachi")
+    base = datetime(2026, 11, 27, 18, 0, tzinfo=karachi)
+    nf = NewsFilter.from_events(
+        cfg,
+        [
+            NewsEvent("EUR Rate", "EUR", "High", base),
+            NewsEvent("USD Speech", "USD", "Medium", base),
+            NewsEvent("USD Minor", "USD", "Low", base),
+            NewsEvent("USD NFP", "USD", "High", base + timedelta(hours=2)),
+        ],
+    )
+    blocked, _, _ = nf.check(base)
+    assert blocked is False
+    blocked2, _, title = nf.check(base + timedelta(hours=2))
+    assert blocked2 is True and title == "USD NFP"
+
+
+def test_news_filter_window_15_before_30_after() -> None:
+    cfg = _base_config()
+    karachi = ZoneInfo("Asia/Karachi")
+    ev_dt = datetime(2026, 11, 27, 18, 30, tzinfo=karachi)
+    nf = NewsFilter.from_events(cfg, [NewsEvent("CPI", "USD", "High", ev_dt)])
+
+    assert nf.check(ev_dt - timedelta(minutes=16))[0] is False
+    assert nf.check(ev_dt - timedelta(minutes=15))[0] is True
+    assert nf.check(ev_dt)[0] is True
+    assert nf.check(ev_dt + timedelta(minutes=30))[0] is True
+    assert nf.check(ev_dt + timedelta(minutes=31))[0] is False
+
+
+def test_news_timezone_eastern_to_karachi() -> None:
+    cfg = _base_config()
+    nf = NewsFilter(cfg, preload_events=[])
+    dt_karachi = nf._parse_datetime("01-15-2026", "8:30am")
+    assert dt_karachi is not None
+    # January is EST (UTC-5); Asia/Karachi is UTC+5 => +10 hours => 18:30
+    assert dt_karachi.hour == 18 and dt_karachi.minute == 30
+
+
+def test_news_skips_all_day_and_tentative() -> None:
+    cfg = _base_config()
+    nf = NewsFilter(cfg, preload_events=[])
+    assert nf._parse_datetime("11-27-2026", "All Day") is None
+    assert nf._parse_datetime("11-27-2026", "Tentative") is None
+
+
+def test_news_next_event() -> None:
+    cfg = _base_config()
+    karachi = ZoneInfo("Asia/Karachi")
+    now = datetime(2026, 11, 27, 15, 0, tzinfo=karachi)
+    nf = NewsFilter.from_events(
+        cfg,
+        [
+            NewsEvent("Past", "USD", "High", now - timedelta(hours=1)),
+            NewsEvent("Later", "USD", "High", now + timedelta(hours=4)),
+            NewsEvent("Soon", "USD", "High", now + timedelta(hours=1)),
+        ],
+    )
+    nxt = nf.next_event(now)
+    assert nxt is not None and nxt.title == "Soon"
+
+
+def test_news_fail_closed_behavior() -> None:
+    cfg = _base_config()
+    cfg["news_filter"]["fail_closed"] = True
+    nf_closed = NewsFilter(cfg, preload_events=None)
+    nf_closed.last_error = "timeout"
+    blocked, _, title = nf_closed.check()
+    assert blocked is True and "fail-closed" in (title or "")
+
+    cfg["news_filter"]["fail_closed"] = False
+    nf_open = NewsFilter(cfg, preload_events=None)
+    nf_open.last_error = "timeout"
+    assert nf_open.check()[0] is False
+
+
+# ---------------------------------------------------------------------------
+# 4. State & Lots Tests
+# ---------------------------------------------------------------------------
+
+def test_state_default_and_lots() -> None:
+    state = AgentState(_base_config())
+    assert state.risk_level() == "Normal"
+    assert state.current_lots() == 0.01
+    state.set_risk_level("Medium")
+    assert state.current_lots() == 0.02
+    state.set_risk_level("High")
+    assert state.current_lots() == 0.03
+    state.set_risk_level("Low")
+    assert state.current_lots() == 0.01
+
+
+def test_state_unknown_level_fallback() -> None:
+    state = AgentState(_base_config())
+    state.set_risk_level("UnknownLevel")
+    assert state.current_lots() == 0.01
+
+
+def test_state_toggles_and_stop() -> None:
+    state = AgentState(_base_config())
+    assert state.voice_on is True
+    state.set_voice(False)
+    assert state.voice_on is False
+    assert state.news_filter_on is True
+    state.set_news_filter(False)
+    assert state.news_filter_on is False
+    assert state.stop_requested is False
+    state.request_stop()
+    assert state.stop_requested is True
+    state.clear_stop()
+    assert state.stop_requested is False
+
+
+# ---------------------------------------------------------------------------
+# 5. Config Tests (Section 6 compliance + deep merge)
+# ---------------------------------------------------------------------------
+
+def test_config_matches_section_6() -> None:
+    cfg = _base_config()
+    assert cfg["agent_name"] == "Qamar AI agent FX"
+    assert cfg["terminal"]["url"] == "https://my.exness.market/webtrading/"
+    assert cfg["terminal"]["symbol"] == "XAU/USD"
+    assert cfg["terminal"]["browser_profile_dir"] == "qamar-browser"
+    assert cfg["trading"]["random_test_mode"] is False
+    assert cfg["trading"]["auto_start"] is True
+    assert cfg["trading"]["trade_cooldown_seconds"] == 10
+    assert cfg["trading"]["poll_seconds"] == 2
+    assert cfg["trading"]["max_spread"] == 0.60
+    assert cfg["trading"]["tp_distance"] == 5.0
+    assert cfg["trading"]["sl_distance"] == 3.0
+    assert cfg["trading"]["breakeven_trigger_pct"] == 0.25
+    assert cfg["trading"]["breakeven_offset"] == 0.25
+    assert cfg["trading"]["trailing_trigger_pct"] == 0.50
+    assert cfg["trading"]["trailing_lock_pct"] == 0.30
+    assert cfg["strategy"]["name"] == "liquidity_trap"
+    assert cfg["strategy"]["min_level_candles"] == 2
+    assert cfg["strategy"]["max_sl_distance"] == 5.0
+    assert cfg["strategy"]["rr_ratio"] == 5.0
+    assert cfg["strategy"]["swift_exit_candles"] == 3
+    assert cfg["strategy"]["vwam_patterns"] is True
+    assert cfg["strategy"]["double_trap_trendlines"] is True
+    assert cfg["strategy"]["fake_retest_traps"] is True
+    assert cfg["strategy"]["break_retest_continuations"] is True
+    assert cfg["strategy"]["unenticed_reversals"] is True
+    assert cfg["strategy"]["max_spatial_gap"] == 0.35
+    assert cfg["strategy"]["forbid_late_candle_seconds"] == 5
+    assert cfg["strategy"]["mtf_scan"] is True
+    assert cfg["strategy"]["intrabar_entry"] is True
+    assert cfg["strategy"]["stagnation_exit_candles"] == 4
+    assert cfg["strategy"]["level_tp_offset"] == 2.00
+    assert cfg["strategy"]["allow_naive_bounce"] is False
+    assert cfg["strategy"]["min_swing_size"] == 1.00
+    assert cfg["risk"]["lots"] == {"Normal": 0.01, "Medium": 0.02, "High": 0.03, "Low": 0.01}
+    assert cfg["risk"]["post_loss_action"] == "none"
+    assert cfg["risk"]["balance_point"] is None
+    assert "daily_loss_limit" not in cfg["risk"]
+    assert cfg["news_filter"]["minutes_before"] == 15
+    assert cfg["news_filter"]["minutes_after"] == 30
+    assert cfg["news_filter"]["currencies"] == ["USD"]
+    assert cfg["news_filter"]["impact"] == "High"
+    assert cfg["news_filter"]["fail_closed"] is False
+    assert cfg["voice"]["enabled"] is True
+    assert cfg["voice"]["speed"] == 1.05
+    assert cfg["voice"]["mic_default"] == "off"
+    assert cfg["voice"]["mic_enabled"] is False
+    assert cfg["voice"]["auto_commentary"] is False
+    assert cfg["voice"]["single_speech_lock"] is True
+    assert cfg["voice"]["chat_and_voice_same_history"] is True
+    assert cfg["voice"]["stt_language"] == "auto"
+    assert "band karo" in cfg["voice"]["stop_phrases"]
+    assert cfg["trading"]["tpsl_fidelity"] == "strict"
+    assert cfg["tts"]["engine"] == "edge"
+    assert cfg["tts"]["voice"] == "ur-PK-AsadNeural"
+    assert "urdu_voice" not in cfg["tts"] and "english_voice" not in cfg["tts"]
+    v = cfg["voice"]
+    vo = cfg["voice_optimization"]
+    assert vo["tts_retry"] == 2
+    assert vo["tts_retry_delay_seconds"] == 1.0
+    assert v["stt_model"] == "small"
+    assert v["stt_beam_size"] == 5
+    assert v["stt_best_of"] == 5
+    assert v["stt_temperature"] == 0.0
+    assert v["stt_confirm_threshold"] == 0.45
+    assert v["silence_end_ms"] == 1200
+    assert v["narration_interval_seconds"] == 60
+    assert v["commentary_silence_seconds"] == 60
+    assert cfg["tools"]["enabled"] is True
+    assert cfg["tools"]["default_weather_city"] == "Karachi"
+    assert cfg["advisor"]["enabled"] is True
+    assert cfg["advisor"]["require_user_confirmation"] is True
+
+
+def test_config_deep_merge_partial_yaml() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "partial.yaml"
+        p.write_text('agent_name: "Qamar AI agent FX"\ntrading:\n  poll_seconds: 5\n', encoding="utf-8")
+        cfg = load_config(p)
+        assert cfg["trading"]["poll_seconds"] == 5
+        assert cfg["trading"]["tp_distance"] == DEFAULT_CONFIG["trading"]["tp_distance"]
+        assert cfg["risk"]["lots"]["High"] == 0.03
+
+
+def test_config_missing_and_invalid() -> None:
+    try:
+        load_config("nonexistent_config_12345.yaml")
+        raise AssertionError("Expected FileNotFoundError")
+    except FileNotFoundError:
+        pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "bad.yaml"
+        p.write_text("trading:\n  tp_distance: -1\n", encoding="utf-8")
+        try:
+            load_config(p)
+            raise AssertionError("Expected ValueError")
+        except ValueError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 6. Journal Tests
+# ---------------------------------------------------------------------------
+
+def test_journal_record_and_read() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        j = Journal(Path(tmp) / "trades_log.jsonl")
+        j.record("open", side="buy", entry=3675.10, volume=0.01)
+        j.record("close", result="closed-tp")
+        rows = j.read_all()
+        assert len(rows) == 2
+        assert rows[0]["event"] == "open" and "timestamp" in rows[0]
+        assert rows[1]["result"] == "closed-tp"
+
+
+# ---------------------------------------------------------------------------
+# 7. Trade Engine + Mock Terminal Tests
+# ---------------------------------------------------------------------------
+
+def _make_engine(tmp_dir: str) -> tuple[TradeEngine, FakeTerminal, Journal, FakeVoice, AgentState]:
+    cfg = _base_config()
+    cfg["trading"]["poll_seconds"] = 0.01
+    state = AgentState(cfg)
+    term = FakeTerminal()
+    journal = Journal(Path(tmp_dir) / "trades_log.jsonl")
+    voice = FakeVoice()
+    engine = TradeEngine(cfg, state, term, journal, voice)
+    return engine, term, journal, voice, state
+
+
+def test_engine_open_trade_uses_actual_entry_price() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, voice, _ = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,675.50", "numbers": [0.01, 3675.50]}]
+        trade = engine.open_trade("buy")
+        assert trade is not None
+        assert trade.entry == 3675.50
+        assert trade.tp == 3680.50 and trade.sl == 3672.50
+        assert term.volume_set == 0.01
+        assert term.clicked_sides == ["buy"]
+        assert journal.read_all()[-1]["event"] == "open"
+        assert len(voice.messages) >= 1
+
+
+def test_engine_open_trade_volume_fail_cancels() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.fail_volume = True
+        trade = engine.open_trade("buy")
+        assert trade is None
+        assert term.clicked_sides == []
+        assert journal.read_all()[-1]["event"] == "skip"
+
+
+def test_engine_open_trade_unconfirmed_entry_no_double_click() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.positions = []
+        # Speed up _wait_for_entry for unit test
+        orig = engine._wait_for_entry
+        engine._wait_for_entry = lambda side, timeout_s=0.05: orig(side, timeout_s=0.05)  # type: ignore
+        trade = engine.open_trade("sell")
+        assert trade is None
+        assert len(term.clicked_sides) == 1
+        assert journal.read_all()[-1]["reason"] == "entry_unconfirmed"
+
+
+def test_engine_case6_tp_sl_fail_closes_position() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,675.00", "numbers": [0.01, 3675.00]}]
+        term.fail_tp_sl = True
+        term.close_succeeds = True
+        trade = engine.open_trade("buy")
+        assert trade is None
+        assert term.closed_calls == 1
+        assert "error_tp_sl_failed.png" in term.screenshots[0]
+        events = [r["event"] for r in journal.read_all()]
+        assert "error" in events and "close" in events
+        assert journal.read_all()[-1]["result"] == "closed-unprotected"
+
+
+def test_engine_case6_tp_sl_fail_close_fails_sets_khatra() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, voice, state = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,675.00", "numbers": [0.01, 3675.00]}]
+        term.fail_tp_sl = True
+        term.close_succeeds = False
+        trade = engine.open_trade("buy")
+        assert trade is not None and trade.status == "unprotected"
+        assert "DANGER" in state.status and state.is_alert is True
+        assert any("close it manually" in m.lower() for m in voice.messages)
+
+
+def test_engine_trailing_at_50_pct_and_tp_hit() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        trade = Trade("buy", 3675.10, 3680.10, 3672.10, 0.01, "2026-11-27T12:00:00")
+        term.mid_prices = [3677.60, 3680.20]
+        result = engine.monitor_trade(trade)
+        assert result == "closed-tp"
+        assert trade.trailing_on is True
+        assert trade.sl == 3676.60
+        assert term.modified_sls == [3676.60]
+        events = [r["event"] for r in journal.read_all()]
+        assert events == ["trail", "close"]
+
+
+def test_engine_trailing_fail_keeps_old_sl() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, _ = _make_engine(tmp)
+        term.fail_modify_sl = True
+        trade = Trade("buy", 3675.10, 3680.10, 3672.10, 0.01, "2026-11-27T12:00:00")
+        term.mid_prices = [3677.60, 3672.00]
+        result = engine.monitor_trade(trade)
+        assert result == "closed-sl"
+        assert trade.sl == 3672.10 and trade.trailing_on is False
+
+
+def test_engine_kill_switch_stops_monitor() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, state = _make_engine(tmp)
+        trade = Trade("buy", 3675.10, 3680.10, 3672.10, 0.01, "2026-11-27T12:00:00")
+        term.mid_prices = [3675.50]
+        state.request_stop()
+        assert engine.monitor_trade(trade) == "stopped / kill switch"
+
+
+def test_engine_on_trade_closed_and_balance_point() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        assert engine.on_trade_closed("closed-tp") == "continue"
+        assert engine.on_trade_closed("closed-sl") == "continue"
+        assert journal.read_all()[-1]["event"] == "post_loss"
+
+        assert engine.balance_below_point() is False
+        engine.config["risk"]["balance_point"] = 50.0
+        term.balance = 45.0
+        assert engine.balance_below_point() is True
+        term.balance = None
+        assert engine.balance_below_point() is False
+
+
+def test_decide_entry_modes() -> None:
+    cfg = _base_config()
+    assert agent.decide_entry(cfg) == (None, "waiting-candles")
+
+    strat = SameLevelStrategy(cfg)
+    assert agent.decide_entry(cfg, strat, 3625.0) == (None, "waiting-setup")
+
+    # Build a full resistance trap sequence via CandleBuilder
+    base = datetime(2026, 11, 27, 10, 0)
+    strat.builder.candles = [
+        _c(base, 0, 3620.0, 3623.0, 3619.5, 3622.5),  # green -> support 3619.5
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),  # green
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),  # red -> resistance 3630.0
+        _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.0),  # red
+        _c(base, 4, 3626.0, 3629.8, 3625.8, 3629.4),  # green bounce toward R
+        _c(base, 5, 3629.6, 3629.9, 3628.0, 3628.4),  # red at R (sellers trap!)
+    ]
+    strat.levels = detect_levels(strat.builder.candles)
+    sig, reason = agent.decide_entry(cfg, strat, 3630.25)
+    assert sig is not None and sig.side == "buy"
+    assert sig.tp == 3632.00 and sig.sl == 3619.50
+    assert "resistance-trap" in reason
+
+
+def _c(base: datetime, minute: int, o: float, h: float, l: float, c: float) -> Candle:
+    return Candle(base + timedelta(minutes=minute), o, h, l, c)
+
+
+def test_strategy_two_plus_candles_create_levels() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3620.0, 3622.0, 3619.0, 3621.5),  # green 1
+        _c(base, 1, 3621.5, 3624.0, 3621.0, 3623.5),  # green 2 -> support
+        _c(base, 2, 3623.5, 3626.0, 3623.0, 3625.5),  # green 3 (3 candles)
+        _c(base, 3, 3625.5, 3627.0, 3624.0, 3624.5),  # red 1
+        _c(base, 4, 3624.5, 3625.0, 3622.5, 3623.0),  # red 2 -> resistance
+    ]
+    levels = detect_levels(candles)
+    assert len(levels) == 2
+    assert levels[0].kind == "support" and levels[0].price == 3619.0 and levels[0].candle_count == 3
+    assert levels[1].kind == "resistance" and levels[1].price == 3627.0 and levels[1].candle_count == 2
+
+
+def test_strategy_one_candle_does_not_create_level() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3620.0, 3622.0, 3619.5, 3621.5),  # 1 green only
+        _c(base, 1, 3621.5, 3622.0, 3620.0, 3620.5),  # 1 red only
+        _c(base, 2, 3620.5, 3622.5, 3620.0, 3621.8),  # 1 green only
+    ]
+    assert detect_levels(candles) == []
+
+
+def test_strategy_levels_alternate() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3620.0, 3622.0, 3619.0, 3621.5),  # green
+        _c(base, 1, 3621.5, 3624.0, 3621.0, 3623.5),  # green -> support
+        _c(base, 2, 3623.5, 3623.8, 3622.0, 3622.5),  # 1 red only (ignored)
+        _c(base, 3, 3622.5, 3625.0, 3622.0, 3624.5),  # green
+        _c(base, 4, 3624.5, 3626.0, 3624.0, 3625.5),  # green (should NOT make 2nd support)
+        _c(base, 5, 3625.5, 3627.5, 3624.5, 3625.0),  # red
+        _c(base, 6, 3625.0, 3625.2, 3623.0, 3623.5),  # red -> resistance
+        _c(base, 7, 3623.5, 3625.0, 3622.8, 3624.8),  # green
+        _c(base, 8, 3624.8, 3626.2, 3624.5, 3626.0),  # green -> support
+    ]
+    levels = detect_levels(candles)
+    assert [l.kind for l in levels] == ["support", "resistance", "support"]
+
+
+def test_strategy_resistance_trap_buy() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3620.5, 3623.0, 3620.0, 3622.5),  # support = 3620.0
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),  # resistance = 3630.0
+        _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.0),
+        _c(base, 4, 3626.0, 3629.6, 3625.8, 3629.2),  # move toward resistance
+        _c(base, 5, 3629.5, 3629.8, 3628.2, 3628.5),  # red candle at resistance
+    ]
+    levels = detect_levels(candles)
+    sig, key = detect_trap_signal(candles, levels, current_price=3630.25)
+    assert sig is not None and key is not None
+    assert sig.side == "buy"
+    assert sig.tp == 3632.00  # crowd SL above resistance
+    assert sig.sl == 3620.00  # crowd TP at support
+
+
+def test_strategy_support_trap_sell() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),  # resistance = 3630.0
+        _c(base, 1, 3628.0, 3628.2, 3624.5, 3625.0),
+        _c(base, 2, 3620.5, 3623.0, 3620.0, 3622.5),  # support = 3620.0
+        _c(base, 3, 3622.5, 3625.0, 3622.0, 3624.5),
+        _c(base, 4, 3624.5, 3624.8, 3620.4, 3620.8),  # move down toward support
+        _c(base, 5, 3620.5, 3621.8, 3620.2, 3621.5),  # green candle at support
+    ]
+    levels = detect_levels(candles)
+    sig, key = detect_trap_signal(candles, levels, current_price=3619.75)
+    assert sig is not None and key is not None
+    assert sig.side == "sell"
+    assert sig.tp == 3618.00  # crowd SL below support
+    assert sig.sl == 3630.00  # crowd TP at resistance
+
+
+def test_strategy_multi_level_and_consumed_no_retrigger() -> None:
+    base = datetime(2026, 11, 27, 10, 0)
+    candles = [
+        _c(base, 0, 3615.5, 3618.0, 3615.0, 3617.5),  # S1 = 3615.0
+        _c(base, 1, 3617.5, 3621.0, 3617.0, 3620.5),
+        _c(base, 2, 3625.5, 3626.0, 3623.0, 3623.5),  # R1 = 3626.0
+        _c(base, 3, 3623.5, 3624.0, 3621.0, 3621.5),
+        _c(base, 4, 3619.5, 3622.0, 3619.0, 3621.5),  # S2 = 3619.0
+        _c(base, 5, 3621.5, 3624.0, 3621.0, 3623.5),
+        _c(base, 6, 3629.5, 3630.0, 3627.5, 3628.0),  # R2 = 3630.0
+        _c(base, 7, 3628.0, 3628.2, 3625.5, 3626.0),
+        _c(base, 8, 3625.0, 3625.8, 3623.0, 3625.6),  # move toward R1 (3626.0)
+        _c(base, 9, 3625.7, 3625.9, 3624.2, 3624.5),  # red at R1
+    ]
+    levels = detect_levels(candles)
+    assert len(levels) == 4
+    consumed: set[tuple[int, int]] = set()
+    sig, key = detect_trap_signal(candles, levels, current_price=3626.25, consumed_keys=consumed)
+    assert sig is not None and sig.side == "buy" and sig.level_price == 3626.0
+    assert sig.tp == 3628.00 and sig.sl == 3619.00
+
+    assert key is not None
+    consumed.add(key)
+    sig2, _ = detect_trap_signal(candles, levels, current_price=3626.25, consumed_keys=consumed)
+    assert sig2 is None
+
+
+def test_strategy_candle_builder_1m_from_live_prices() -> None:
+    builder = CandleBuilder(candle_seconds=60)
+    t0 = datetime(2026, 11, 27, 10, 0, 5)
+    assert builder.update(3620.0, t0) is None
+    assert builder.update(3621.5, t0 + timedelta(seconds=20)) is None
+    assert builder.update(3619.8, t0 + timedelta(seconds=35)) is None
+    assert builder.update(3621.0, t0 + timedelta(seconds=50)) is None
+    closed = builder.update(3621.2, t0 + timedelta(seconds=60))
+    assert closed is not None
+    assert (closed.open, closed.high, closed.low, closed.close, closed.color) == (
+        3620.0, 3621.5, 3619.8, 3621.0, "green"
+    )
+
+
+def test_engine_open_trade_uses_strategy_tp_sl_and_slippage_guard() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, _ = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,630.25", "numbers": [0.01, 3630.25]}]
+        trade = engine.open_trade("buy", reason="same-level", tp=3632.00, sl=3620.00)
+        assert trade is not None
+        assert trade.tp == 3632.00 and trade.sl == 3620.00
+        assert term.tp_sl_calls == [(3632.00, 3620.00)]
+
+        # Slippage past strategy TP triggers protective close
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,633.00", "numbers": [0.01, 3633.00]}]
+        bad_trade = engine.open_trade("buy", reason="same-level", tp=3632.00, sl=3620.00)
+        assert bad_trade is None
+        assert term.closed_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Qamar Browser & File Content Rules (Section 14 & 15)
+# ---------------------------------------------------------------------------
+
+def test_spelling_consistency() -> None:
+    forbidden = "k" + "amar"
+    for ext in ("*.py", "*.bat", "*.yaml", "*.md"):
+        for path in PROJECT_ROOT.rglob(ext):
+            if ".venv" in path.parts or "models" in path.parts or "qamar-browser" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore").lower()
+            assert forbidden not in text, f"Forbidden typo mila in {path}"
+
+
+def test_no_legacy_browser_artifacts() -> None:
+    legacy_fn = "chrome_" + "debug"
+    legacy_num = "922" + "2"
+    for ext in ("*.py", "*.bat", "*.yaml", "*.md"):
+        for path in PROJECT_ROOT.rglob(ext):
+            if ".venv" in path.parts or "models" in path.parts or path.name == "DESIGN.md":
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore").lower()
+            assert legacy_fn not in text, f"Purana {legacy_fn} mila in {path}"
+            assert legacy_num not in text, f"Purana {legacy_num} mila in {path}"
+
+
+def test_no_user_facing_debug_or_port_words() -> None:
+    user_facing_files = [
+        "risk_panel.py",
+        "agent.py",
+        "voice.py",
+        "live_voice.py",
+        "advisor.py",
+        "assistant_tools.py",
+        "trade_engine.py",
+        "news_filter.py",
+        "state.py",
+        "strategy.py",
+        "ai_advisor.py",
+        "journal.py",
+        "config_loader.py",
+        "config.yaml",
+        "README.md",
+        "run_agent.bat",
+        "run_agent_v2.bat",
+        "qamar_browser.bat",
+        "diagnose.bat",
+        "make_desktop_icon.bat",
+    ]
+    pattern = re.compile(r"\b(?:debug|port)\b", re.IGNORECASE)
+    for rel in user_facing_files:
+        text = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        assert not pattern.search(text), f"User-facing debug/port word mila in {rel}"
+
+
+def test_news_filter_refresh_xml_parsing() -> None:
+    xml_body = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <weeklyevents>
+      <event>
+        <title>Non-Farm Employment Change</title>
+        <country>USD</country>
+        <date>01-15-2026</date>
+        <time>8:30am</time>
+        <impact>High</impact>
+      </event>
+      <event>
+        <title>Minor Speech</title>
+        <country>USD</country>
+        <date>01-15-2026</date>
+        <time>10:00am</time>
+        <impact>Medium</impact>
+      </event>
+      <event>
+        <title>EUR Bank Holiday</title>
+        <country>EUR</country>
+        <date>01-15-2026</date>
+        <time>All Day</time>
+        <impact>High</impact>
+      </event>
+    </weeklyevents>"""
+
+    class _FakeResp:
+        content = xml_body
+
+        @staticmethod
+        def raise_for_status() -> None:
+            return None
+
+    cfg = _base_config()
+    nf = NewsFilter(cfg)
+    with patch("news_filter.requests.get", return_value=_FakeResp()):
+        assert nf.refresh() is True
+    assert nf.last_error is None
+    nxt = nf.next_event(datetime(2026, 1, 15, 0, 0, tzinfo=ZoneInfo("Asia/Karachi")))
+    assert nxt is not None and nxt.title == "Non-Farm Employment Change"
+    assert nxt.dt.hour == 18 and nxt.dt.minute == 30
+
+
+def test_news_filter_refresh_failure_keeps_old_events() -> None:
+    cfg = _base_config()
+    karachi = ZoneInfo("Asia/Karachi")
+    ev = NewsEvent("Existing NFP", "USD", "High", datetime(2026, 11, 27, 18, 30, tzinfo=karachi))
+    nf = NewsFilter.from_events(cfg, [ev])
+    with patch("news_filter.requests.get", side_effect=ConnectionError("offline")):
+        assert nf.refresh() is False
+    assert nf.last_error is not None
+    assert nf.check(datetime(2026, 11, 27, 18, 30, tzinfo=karachi))[0] is True
+
+
+def test_voice_off_and_fallback() -> None:
+    from voice import Voice
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    v = Voice(cfg, state, enable_audio_io=False)
+    state.set_voice(False)
+    v.say("Khamosh rehna chahiye")
+    assert v._queue.empty() is True
+    v._engine = None
+    v._speak_once("Fallback message")
+    v.stop()
+
+
+def test_no_legacy_tts_anywhere() -> None:
+    legacy_tts = "py" + "ttsx3"
+    for ext in ("*.py", "*.txt", "*.bat"):
+        for path in PROJECT_ROOT.rglob(ext):
+            if ".venv" in path.parts or path.name == "test_logic.py":
+                continue
+            txt = path.read_text(encoding="utf-8", errors="ignore").lower()
+            assert legacy_tts not in txt, f"Old robotic {legacy_tts} mila in {path}"
+
+
+def test_engine_sell_trailing_and_tp_hit() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        trade = Trade("sell", 3675.10, 3670.10, 3678.10, 0.01, "2026-11-27T12:00:00")
+        term.mid_prices = [3672.60, 3670.00]
+        result = engine.monitor_trade(trade)
+        assert result == "closed-tp"
+        assert trade.trailing_on is True
+        assert trade.sl == 3673.60
+        assert term.modified_sls == [3673.60]
+        assert journal.read_all()[0]["event"] == "trail"
+
+
+def test_engine_unprotected_retry_recovers_tp_sl() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, state = _make_engine(tmp)
+        engine.tp_sl_retry_seconds = 0.0
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,675.00", "numbers": [0.01, 3675.00]}]
+        term.mid_prices = [3680.50]
+        trade = Trade("buy", 3675.00, 3680.00, 3672.00, 0.01, "2026-11-27T12:00:00", status="unprotected")
+        state.set_status("KHATRA: trade khuli hai, TP/SL nahi laga!", is_alert=True)
+        result = engine.monitor_trade(trade)
+        assert result == "closed-tp"
+        assert term.tp_sl_calls == [(3680.00, 3672.00)]
+        assert state.is_alert is False
+
+
+def test_terminal_constants_and_stealth_script() -> None:
+    import terminal
+
+    assert terminal.LOCATE_TIMEOUT_MS == 3000
+    assert terminal.LOCATE_RETRIES == 3
+    assert terminal.LOCATE_RETRY_WAIT_S == 2
+    assert "navigator" in terminal.STEALTH_INIT_SCRIPT
+    assert "webdriver" in terminal.STEALTH_INIT_SCRIPT
+    assert "window.chrome.runtime" in terminal.STEALTH_INIT_SCRIPT
+
+
+def test_qamar_link_matches_between_terminal_and_helper() -> None:
+    import qamar_browser
+    import terminal
+
+    assert terminal._QAMAR_LINK == qamar_browser._QAMAR_LINK == 9223
+
+
+def test_terminal_uses_installed_chrome_and_stealth() -> None:
+    src = (PROJECT_ROOT / "terminal.py").read_text(encoding="utf-8")
+    assert 'channel="chrome"' in src
+    assert "STEALTH_INIT_SCRIPT" in src
+    assert "Qamar browser - XAU/USD" in src
+
+
+def test_qamar_browser_helper_and_bat_rules() -> None:
+    helper_src = (PROJECT_ROOT / "qamar_browser.py").read_text(encoding="utf-8")
+    assert "chrome.exe" in helper_src and "qamar-browser" in helper_src
+    bat_src = (PROJECT_ROOT / "qamar_browser.bat").read_text(encoding="utf-8")
+    assert "qamar_browser.py" in bat_src and "agent.py" not in bat_src
+
+
+def test_all_bat_files_have_crlf_endings() -> None:
+    bats = list(PROJECT_ROOT.glob("*.bat"))
+    assert len(bats) >= 5
+    for bat in bats:
+        raw = bat.read_bytes()
+        assert b"\r\n" in raw, f"CRLF missing in {bat.name}"
+        stripped = raw.replace(b"\r\n", b"")
+        assert b"\n" not in stripped, f"Unix LF found in {bat.name}"
+
+
+def test_logo_assets_exist() -> None:
+    assert (PROJECT_ROOT / "logo.png").stat().st_size > 100
+    assert (PROJECT_ROOT / "logo.ico").stat().st_size > 100
+
+
+# ---------------------------------------------------------------------------
+# 9. Agent Lock Tests
+# ---------------------------------------------------------------------------
+
+def test_agent_lock_lifecycle_and_stale_recovery() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        lock_file = Path(tmp) / "agent.lock"
+        assert agent._take_lock(lock_file, pid=1111) is True
+        assert lock_file.read_text(encoding="utf-8") == "1111"
+
+        # Fresh lock blocks second agent
+        assert agent._take_lock(lock_file, pid=2222) is False
+
+        # Stale lock (> 60s) is replaced
+        old_t = time.time() - (agent.LOCK_STALE_SECONDS + 10)
+        os.utime(lock_file, (old_t, old_t))
+        assert agent._take_lock(lock_file, pid=3333) is True
+        assert lock_file.read_text(encoding="utf-8") == "3333"
+
+        # Drop lock allows re-acquire
+        agent._drop_lock(lock_file)
+        assert not lock_file.exists()
+        assert agent._take_lock(lock_file, pid=4444) is True
+
+
+def test_live_monitor_waits_until_position_actually_closes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.is_live_terminal = True  # type: ignore
+
+        polls = {"n": 0}
+
+        def _fake_positions() -> list[dict]:
+            polls["n"] += 1
+            # First 2 polls still open even though price >= TP, 3rd poll closed on Exness
+            if polls["n"] < 3:
+                return [{"raw": "XAU/USD Buy 0.01 3,675.10", "numbers": [3675.10, 0.01]}]
+            return []
+
+        term.get_open_positions = _fake_positions  # type: ignore
+        term.mid_prices = [3680.50, 3680.60, 3680.60]
+        trade = Trade("buy", 3675.10, 3680.10, 3672.10, 0.01, "2026-11-27T12:00:00")
+        result = engine.monitor_trade(trade)
+        assert polls["n"] == 3
+        assert result == "closed-tp"
+        assert journal.read_all()[-1]["event"] == "close"
+
+
+def test_agent_loop_strict_single_trade_and_reanalysis_after_close() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["trading"]["poll_seconds"] = 0.01
+        cfg["trading"]["trade_cooldown_seconds"] = 0.0
+        cfg["strategy"]["name"] = "same_level_rule"
+        a = agent.Agent(PROJECT_ROOT / "config.yaml")
+        a.config = cfg
+        a.state = AgentState(cfg)
+        a.voice = FakeVoice()  # type: ignore
+        a.journal = Journal(Path(tmp) / "loop.jsonl")
+        a.news = NewsFilter.from_events(cfg, [])
+        a.strategy = SameLevelStrategy(cfg)
+
+        class _SeqTerminal(FakeTerminal):
+            is_live_terminal = True
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.step = 0
+
+            def get_open_positions(self) -> list[dict]:
+                self.step += 1
+                # Steps 1-2: pehle se open position baghair TP/SL -> next trade BLOCKED!
+                if self.step <= 2:
+                    return [{"raw": "XAU/USD Buy 0.01 3,625.00 Add Add", "numbers": [3625.00, 0.01], "has_tp": False, "has_sl": False}]
+                # Steps 3-5: position closed -> openTrade #1 -> monitor sees open then close!
+                if self.step == 3:
+                    return []
+                if self.step == 4:
+                    return [{"raw": "XAU/USD Buy 0.01 3,630.25", "numbers": [3630.25, 0.01], "has_tp": True, "has_sl": True}]
+                if self.step == 5:
+                    return [{"raw": "XAU/USD Buy 0.01 3,630.25", "numbers": [3630.25, 0.01], "has_tp": True, "has_sl": True}]
+                a.state.request_stop()
+                return []
+
+        seq_term = _SeqTerminal()
+        seq_term.mid_prices = [3630.25] * 10
+        a._lock_path = Path(tmp) / "agent.lock"
+        a.state.set_ai(False)
+        a.terminal = seq_term  # type: ignore
+        a.engine = TradeEngine(cfg, a.state, seq_term, a.journal, a.voice, on_price=a.strategy.on_price)
+
+        base = datetime(2026, 11, 27, 10, 0)
+        a.strategy.builder.candles = [
+            _c(base, 0, 3620.5, 3623.0, 3620.0, 3622.5),
+            _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+            _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),
+            _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.0),
+            _c(base, 4, 3626.0, 3629.6, 3625.8, 3629.2),
+            _c(base, 5, 3629.5, 3629.8, 3628.2, 3628.5),
+        ]
+        a.strategy.levels = detect_levels(a.strategy.builder.candles)
+        a._loop()
+
+        # Exactly 1 new trade opened ONLY after the unprotected existing trade closed!
+        assert seq_term.clicked_sides == ["buy"]
+        assert seq_term.tp_sl_calls == [(3632.00, 3620.00)]
+        events = [r["event"] for r in a.journal.read_all()]
+        assert "open" in events and "close" in events
+
+
+def test_risk_panel_glass_ui_controls() -> None:
+    from risk_panel import RiskPanel
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    flags = {"started": 0, "killed": 0, "sent": [], "ptt": []}
+    nf = NewsFilter.from_events(
+        cfg,
+        [NewsEvent("Average Hourly Earnings m/m", "USD", "High", datetime(2026, 12, 4, 23, 40, tzinfo=ZoneInfo("Asia/Karachi")))],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        settings_path = Path(tmp) / "user_settings.json"
+        panel = RiskPanel(
+            cfg,
+            state,
+            on_start=lambda: flags.__setitem__("started", flags["started"] + 1),
+            on_kill=lambda: flags.__setitem__("killed", flags["killed"] + 1),
+            news_filter=nf,
+            on_chat_send=lambda txt: flags["sent"].append(txt),
+            on_ptt_start=lambda: flags["ptt"].append("down"),
+            on_ptt_stop=lambda: flags["ptt"].append("up"),
+            user_settings_path=settings_path,
+        )
+        try:
+            # Voice picker dropdown & Sun lo removed cleanly; single voice Asad fixed
+            assert state.selected_voice == "ur-PK-AsadNeural"
+            assert not hasattr(panel, "_voice_combo")
+            assert not hasattr(panel, "_preview_btn_ids")
+
+            panel.select_risk("High")
+            assert state.risk_level() == "High" and state.current_lots() == 0.03
+            panel.select_risk("Low")
+            assert state.risk_level() == "Low" and state.current_lots() == 0.01
+
+            panel.toggle_voice()
+            assert state.voice_on is False
+            panel.toggle_voice()
+            assert state.voice_on is True
+            # Default Mic is OFF; header Muse Mic & CONTROLS Mic & Chat Call stay synced
+            assert state.mic_on is False
+            panel.toggle_mic()
+            assert state.mic_on is True
+            panel.toggle_mic()
+            assert state.mic_on is False
+            panel.toggle_news()
+            assert state.news_filter_on is False
+
+            # Header Chat switch replaces static LIVE pill & opens/closes Chat without killing voice
+            assert "Chat" in panel.canvas.itemcget(panel._chat_btn_ids["lbl"], "text")
+            assert panel._call_mic_btn_ids
+            panel._refresh_status()
+            assert panel.canvas.itemcget(panel._status_text, "fill") == "#15803d"
+
+            panel.toggle_chat()
+            assert state.chat_open is True and panel._chat_win is not None
+            assert panel._chat_mic_btn is not None
+            panel._chat_mic_btn.invoke()
+            assert state.mic_on is True and "On Call" in panel._chat_mic_btn.cget("text")
+            panel._chat_mic_btn.invoke()
+            assert state.mic_on is False and "Call" in panel._chat_mic_btn.cget("text")
+            panel.push_chat_message({"id": "u1", "role": "user", "text": "Gold price?\u0905", "source": "chat"})
+            panel.push_chat_message({"id": "a1", "role": "agent", "text": "Gold abhi \u0905 3639 par hai.", "source": "chat"})
+            panel._drain_chat_queue()
+            chat_txt = panel._chat_text_widget.get("1.0", "end")  # type: ignore[union-attr]
+            assert "Gold price?" in chat_txt and "Gold abhi" in chat_txt
+            assert not re.search(r"[\u0900-\u097F]", chat_txt)
+
+            panel._chat_entry_var.set("Time kya hai?")  # type: ignore[union-attr]
+            panel._send_chat_input()
+            assert flags["sent"] == ["Time kya hai?"]
+            panel._on_ptt_press()
+            panel._on_ptt_release()
+            assert flags["ptt"] == ["down", "up"]
+
+            # Closing Chat leaves Voice & Trading uninterrupted
+            panel.toggle_chat()
+            assert state.chat_open is False and panel._chat_win is None
+            assert state.voice_on is True and flags["killed"] == 0
+
+            panel._handle_start_click()
+            assert flags["started"] == 1
+            state.set_running(True)
+            state.set_status("Scanning (Candles:1 | S:- | R:-)")
+            panel._refresh_status()
+            assert "RUNNING" in panel.canvas.itemcget(panel._start_btn_ids["txt"], "text")
+
+            state.set_status("DANGER: Trade is open without TP/SL!", is_alert=True)
+            panel._refresh_status()
+            assert panel.canvas.itemcget(panel._status_text, "fill") == "#991b1b"
+        finally:
+            panel._on_window_close()
+        assert flags["killed"] == 1
+
+
+def test_liquidity_trap_dual_zone_geometry() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    candles = [
+        _c(base, 0, 3622.0, 3623.0, 3619.5, 3620.0),  # push down into low 3619.5
+        _c(base, 1, 3620.2, 3622.5, 3620.0, 3622.0),  # green 1
+        _c(base, 2, 3622.0, 3626.0, 3621.8, 3625.5),  # green 2 -> support zone
+        _c(base, 3, 3625.5, 3630.5, 3625.0, 3629.5),  # push up into peak 3630.5
+        _c(base, 4, 3629.4, 3629.8, 3627.0, 3627.5),  # red 1
+        _c(base, 5, 3627.5, 3627.8, 3625.0, 3625.5),  # red 2 -> resistance zone
+    ]
+    zones = detect_dual_zones(candles)
+    assert len(zones) == 2
+    sup, res = zones[0], zones[1]
+    assert sup.kind == "support" and sup.wick_line == 3619.5 and sup.body_line == 3620.0
+    assert res.kind == "resistance" and res.wick_line == 3630.5 and res.body_line == 3629.5
+
+
+def test_liquidity_trap_multi_timeframe_aggregation_and_bias() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    m1 = [_c(base, i, 3620.0 + i * 0.2, 3620.5 + i * 0.2, 3619.8 + i * 0.2, 3620.3 + i * 0.2) for i in range(10)]
+    m5 = aggregate_candles(m1, 5)
+    assert len(m5) == 2
+    assert m5[0].open == 3620.0 and m5[0].close == m1[4].close
+    assert m5[0].high == max(x.high for x in m1[:5])
+    assert m5[0].low == min(x.low for x in m1[:5])
+
+    # Uptrend HH + HL sequence
+    trend = [
+        _c(base, 0, 3610.0, 3613.0, 3609.0, 3612.0),  # S1 = 3609
+        _c(base, 1, 3612.0, 3615.0, 3611.5, 3614.5),
+        _c(base, 2, 3614.5, 3616.0, 3613.0, 3613.5),  # R1 = 3616
+        _c(base, 3, 3613.5, 3614.0, 3611.5, 3612.0),
+        _c(base, 4, 3612.0, 3615.0, 3611.0, 3614.5),  # S2 = 3611 (> 3609)
+        _c(base, 5, 3614.5, 3618.0, 3614.0, 3617.5),
+        _c(base, 6, 3617.5, 3620.0, 3616.5, 3617.0),  # R2 = 3620 (> 3616)
+        _c(base, 7, 3617.0, 3617.2, 3615.0, 3615.5),
+    ]
+    assert detect_macro_bias(trend) == "uptrend"
+
+
+def test_liquidity_trap_scenario_a_exact_bounce_sell_and_buy() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    # Resistance zone at body=3629.5, wick=3630.0 -> 2 red bounce candles without breaking 3630.0 -> SELL
+    candles_sell = [
+        _c(base, 0, 3620.0, 3623.0, 3619.5, 3622.5),  # S
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),  # R (body=3629.5, wick=3630.0)
+        _c(base, 3, 3628.0, 3628.5, 3625.5, 3626.0),
+        _c(base, 4, 3626.0, 3628.8, 3625.8, 3628.5),  # approach from below
+        _c(base, 5, 3629.4, 3629.9, 3628.2, 3628.4),  # reaction red 1 (no break)
+        _c(base, 6, 3628.4, 3628.7, 3627.4, 3627.6),  # reaction red 2 -> SELL
+    ]
+    zones_s = detect_dual_zones(candles_sell)
+    sig_s, key_s = detect_liquidity_trap_signal(candles_sell, zones_s, current_price=3627.6)
+    assert sig_s is not None and key_s is not None
+    assert sig_s.side == "sell" and "zone-bounce" in sig_s.reason
+    assert sig_s.sl == 3630.30  # 3630.0 + 0.30 wick buffer
+    assert abs((3627.6 - sig_s.tp) - 5.0 * (sig_s.sl - 3627.6)) < 0.05  # 1:5 R:R
+
+    # Support zone at body=3620.5, wick=3620.0 -> 2 green bounce candles without breaking 3620.0 -> BUY
+    candles_buy = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),  # R
+        _c(base, 1, 3628.0, 3628.2, 3624.5, 3625.0),
+        _c(base, 2, 3620.5, 3623.0, 3620.0, 3622.5),  # S (body=3620.5, wick=3620.0)
+        _c(base, 3, 3622.5, 3625.0, 3622.0, 3624.5),
+        _c(base, 4, 3624.5, 3624.8, 3621.2, 3621.5),  # approach from above
+        _c(base, 5, 3620.6, 3621.9, 3620.1, 3621.7),  # reaction green 1 (no break)
+        _c(base, 6, 3621.7, 3622.8, 3621.5, 3622.6),  # reaction green 2 -> BUY
+    ]
+    zones_b = detect_dual_zones(candles_buy)
+    sig_b, key_b = detect_liquidity_trap_signal(candles_buy, zones_b, current_price=3622.6)
+    assert sig_b is not None and key_b is not None
+    assert sig_b.side == "buy" and "zone-bounce" in sig_b.reason
+    assert sig_b.sl == 3619.70
+    assert abs((sig_b.tp - 3622.6) - 5.0 * (3622.6 - sig_b.sl)) < 0.05
+
+
+def test_liquidity_trap_scenario_b_fakeout_sweep_sell_and_buy() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    # Resistance sweep above 3630.0 then snap-back close inside body 3629.5 -> SELL
+    candles_r = [
+        _c(base, 0, 3620.0, 3623.0, 3619.5, 3622.5),
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),  # R wick=3630.0, body=3629.5
+        _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.0),
+        _c(base, 4, 3626.0, 3629.0, 3625.8, 3628.8),  # approach from below
+        _c(base, 5, 3628.8, 3631.2, 3628.6, 3630.6),  # fake breakout into void space (sweep=3631.2)
+        _c(base, 6, 3630.6, 3630.9, 3628.2, 3628.5),  # aggressive close back inside (< 3629.5) -> SELL!
+    ]
+    zones_r = detect_dual_zones(candles_r)
+    sig_r, _ = detect_liquidity_trap_signal(candles_r, zones_r, current_price=3628.5)
+    assert sig_r is not None and sig_r.side == "sell"
+    assert "liquidity-sweep" in sig_r.reason
+    assert sig_r.sl == 3631.50  # 3631.2 + 0.30 beyond sweep wick
+    assert sig_r.tp == round(3628.5 - 5.0 * (3631.50 - 3628.5), 2)  # 1:5 R:R = 3613.50
+    assert sig_r.swift_exit_candles == 3
+
+    # Support sweep below 3620.0 then snap-back close inside > 3620.5 -> BUY
+    candles_s = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),
+        _c(base, 1, 3628.0, 3628.2, 3624.5, 3625.0),
+        _c(base, 2, 3620.5, 3623.0, 3620.0, 3622.5),  # S wick=3620.0, body=3620.5
+        _c(base, 3, 3622.5, 3625.0, 3622.0, 3624.5),
+        _c(base, 4, 3624.5, 3624.8, 3621.0, 3621.2),  # approach from above
+        _c(base, 5, 3621.2, 3621.4, 3618.8, 3619.2),  # fake breakdown into void space (sweep=3618.8)
+        _c(base, 6, 3619.2, 3621.8, 3619.0, 3621.5),  # aggressive close back inside (> 3620.5) -> BUY!
+    ]
+    zones_s = detect_dual_zones(candles_s)
+    sig_s, _ = detect_liquidity_trap_signal(candles_s, zones_s, current_price=3621.5)
+    assert sig_s is not None and sig_s.side == "buy"
+    assert "liquidity-sweep" in sig_s.reason
+    assert sig_s.sl == 3618.50
+    assert sig_s.tp == round(3621.5 + 5.0 * (3621.5 - 3618.50), 2)
+
+
+def test_liquidity_trap_rejects_excessive_risk_above_5_dollars() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    candles = [
+        _c(base, 0, 3620.0, 3623.0, 3619.5, 3622.5),
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),
+        _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.0),
+        _c(base, 4, 3626.0, 3629.0, 3625.8, 3628.8),
+        _c(base, 5, 3628.8, 3637.0, 3628.6, 3635.5),  # huge 8.0 spike exceeding $5 ceiling
+        _c(base, 6, 3635.5, 3635.7, 3628.2, 3628.5),
+    ]
+    zones = detect_dual_zones(candles)
+    sig, _ = detect_liquidity_trap_signal(candles, zones, current_price=3628.5, max_sl_distance=5.0)
+    assert sig is None
+
+
+def test_liquidity_trap_swift_3_candle_profit_exit() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        candle_count = {"n": 10}
+        engine.candle_count_fn = lambda: candle_count["n"]
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,621.50", "numbers": [0.01, 3621.50]}]
+        trade = engine.open_trade("buy", reason="liquidity-sweep", tp=3636.50, sl=3618.50, swift_exit_candles=3)
+        assert trade is not None and trade.swift_exit_candles == 3 and trade.entry_candle_idx == 10
+
+        def _advancing_mid() -> float:
+            candle_count["n"] += 1
+            # Holds mid-way through candle 3..5 without closing early under strict TP/SL fidelity, then hits full TP!
+            return 3625.00 if candle_count["n"] < 15 else 3636.80
+
+        term.get_mid_price = _advancing_mid  # type: ignore
+        result = engine.monitor_trade(trade)
+        assert result == "closed-tp"
+        assert candle_count["n"] == 15
+        assert "TP hit" in journal.read_all()[-1]["reason"]
+
+
+def test_build_strategy_switcher_and_mtf_no_premature_trigger() -> None:
+    cfg = _base_config()
+    assert isinstance(build_strategy(cfg), LiquidityTrapStrategy)
+    cfg2 = _base_config()
+    cfg2["strategy"]["name"] = "same_level_rule"
+    assert isinstance(build_strategy(cfg2), SameLevelStrategy)
+
+    # Forming an M5 zone at the end of 20 M1 candles must not trigger on its own forming candles
+    strat = LiquidityTrapStrategy(cfg)
+    base = datetime(2026, 11, 30, 10, 0)
+    for i in range(25):
+        p = 3620.0 + (i % 6)
+        strat.on_price(p, now=base + timedelta(minutes=i))
+    for z in strat.zones:
+        assert z.end_idx < len(strat.builder.candles)
+
+
+def test_vwam_v_pattern_single_sweep_buy() -> None:
+    base = datetime(2026, 11, 30, 12, 0)
+    # R=3628.0 -> drop to support S=3624.0 -> sharp single rally to 3627.9 -> 1 non-breaching red candle -> BUY
+    candles = [
+        _c(base, 0, 3626.5, 3628.0, 3626.2, 3627.8),  # R anchor 3628.0
+        _c(base, 1, 3627.8, 3627.9, 3625.5, 3625.7),  # aggressive drop
+        _c(base, 2, 3625.7, 3625.8, 3624.0, 3624.3),  # support low 3624.0
+        _c(base, 3, 3624.3, 3626.8, 3624.2, 3626.6),  # sharp V rejection upward
+        _c(base, 4, 3626.6, 3627.8, 3626.5, 3627.7),  # pushes straight back to R
+        _c(base, 5, 3627.7, 3627.95, 3627.0, 3627.2), # single non-breaching red bait candle
+    ]
+    zones = detect_dual_zones(candles)
+    sig, key = detect_liquidity_trap_signal(
+        candles, zones, current_price=3627.2, allow_vwam=True, allow_bounce=False
+    )
+    assert sig is not None and key is not None
+    assert sig.side == "buy"
+    assert "v-pattern-sweep-buy" in sig.reason
+    assert sig.sl == 3623.70  # 3624.0 - 0.30 wick buffer (<= $5 risk ceiling)
+    assert abs((sig.tp - 3627.2) - 5.0 * (3627.2 - sig.sl)) < 0.05
+
+
+def test_vwam_a_pattern_single_sweep_sell() -> None:
+    base = datetime(2026, 11, 30, 12, 0)
+    # S=3624.0 -> rally to resistance R=3628.0 -> sharp single drop to 3624.1 -> 1 non-breaching green candle -> SELL
+    candles = [
+        _c(base, 0, 3625.5, 3625.8, 3624.0, 3624.2),  # S anchor 3624.0
+        _c(base, 1, 3624.2, 3626.5, 3624.1, 3626.3),  # rally to R
+        _c(base, 2, 3626.3, 3628.0, 3626.2, 3627.7),  # resistance high 3628.0
+        _c(base, 3, 3627.7, 3627.8, 3625.2, 3625.4),  # sharp A rejection downward
+        _c(base, 4, 3625.4, 3625.5, 3624.2, 3624.3),  # pushes straight back to S
+        _c(base, 5, 3624.3, 3625.0, 3624.05, 3624.8), # single non-breaching green bait candle
+    ]
+    zones = detect_dual_zones(candles)
+    sig, key = detect_liquidity_trap_signal(
+        candles, zones, current_price=3624.8, allow_vwam=True, allow_bounce=False
+    )
+    assert sig is not None and key is not None
+    assert sig.side == "sell"
+    assert "a-pattern-sweep-sell" in sig.reason
+    assert sig.sl == 3628.30  # 3628.0 + 0.30 wick buffer
+    assert abs((3624.8 - sig.tp) - 5.0 * (sig.sl - 3624.8)) < 0.05
+
+
+def test_vwam_w_pattern_forbids_red_trap_and_triggers_on_breach() -> None:
+    base = datetime(2026, 11, 30, 12, 0)
+    # W-pattern: H_key=3630.0 -> L1=3622.0 -> H_mid=3627.2 (65% retracement) -> L2=3623.0 (gap > L1)
+    candles = [
+        _c(base, 0, 3628.5, 3630.0, 3628.0, 3628.2),  # H_key = 3630.0
+        _c(base, 1, 3628.2, 3628.4, 3624.5, 3624.8),
+        _c(base, 2, 3624.8, 3625.0, 3622.0, 3622.4),  # L1 = 3622.0
+        _c(base, 3, 3622.4, 3627.2, 3622.3, 3626.8),  # H_mid = 3627.2 (65% of 8.0 move)
+        _c(base, 4, 3626.8, 3626.9, 3623.0, 3623.5),  # L2 = 3623.0 (structural gap +1.0 above L1)
+        _c(base, 5, 3623.5, 3629.6, 3623.4, 3629.4),  # rally toward H_key
+        _c(base, 6, 3629.4, 3629.9, 3628.5, 3628.7),  # FALSE RED TRAP at H_key -> MUST NOT BUY OR SELL!
+    ]
+    zones = detect_dual_zones(candles)
+    note: list[str] = []
+    sig_trap, _ = detect_liquidity_trap_signal(
+        candles, zones, current_price=3628.7, allow_vwam=True, allow_bounce=False, status_note=note
+    )
+    assert sig_trap is None
+    assert note == ["W-wait"]
+
+    # Mandatory breach candle closes cleanly above H_key + breakout_buffer (3630.15) -> BUY!
+    candles_breach = candles + [_c(base, 7, 3628.7, 3631.4, 3628.6, 3631.0)]
+    sig_buy, _ = detect_liquidity_trap_signal(
+        candles_breach, zones, current_price=3631.0, allow_vwam=True, allow_bounce=False
+    )
+    assert sig_buy is not None and sig_buy.side == "buy"
+    assert "w-pattern-breach-buy" in sig_buy.reason
+    assert sig_buy.level_price == 3630.0
+    assert 3626.0 <= sig_buy.sl < 3631.0
+
+
+def test_vwam_m_pattern_forbids_green_trap_and_triggers_on_breach() -> None:
+    base = datetime(2026, 11, 30, 12, 0)
+    # M-pattern: L_key=3620.0 -> H1=3628.0 -> L_mid=3623.2 (60% retracement) -> H2=3628.2 -> green trap @ L_key -> breach SELL
+    candles = [
+        _c(base, 0, 3621.5, 3622.0, 3620.0, 3621.8),  # L_key = 3620.0
+        _c(base, 1, 3621.8, 3626.0, 3621.6, 3625.8),
+        _c(base, 2, 3625.8, 3628.0, 3625.5, 3627.6),  # H1 = 3628.0
+        _c(base, 3, 3627.6, 3627.7, 3623.2, 3623.6),  # L_mid = 3623.2 (60% pullback)
+        _c(base, 4, 3623.6, 3628.2, 3623.5, 3627.5),  # H2 = 3628.2 (retest / slight trap breach above H1)
+        _c(base, 5, 3627.5, 3627.6, 3620.4, 3620.6),  # drop to L_key
+        _c(base, 6, 3620.6, 3621.8, 3620.1, 3621.4),  # FALSE GREEN TRAP at L_key -> MUST NOT BUY OR SELL!
+    ]
+    zones = detect_dual_zones(candles)
+    note: list[str] = []
+    sig_trap, _ = detect_liquidity_trap_signal(
+        candles, zones, current_price=3621.4, allow_vwam=True, allow_bounce=False, status_note=note
+    )
+    assert sig_trap is None
+    assert note == ["M-wait"]
+
+    # Mandatory breach candle closes cleanly below L_key - breakout_buffer (3619.85) -> SELL!
+    candles_breach = candles + [_c(base, 7, 3621.4, 3621.5, 3618.7, 3619.0)]
+    sig_sell, _ = detect_liquidity_trap_signal(
+        candles_breach, zones, current_price=3619.0, allow_vwam=True, allow_bounce=False
+    )
+    assert sig_sell is not None and sig_sell.side == "sell"
+    assert "m-pattern-breach-sell" in sig_sell.reason
+    assert sig_sell.level_price == 3620.0
+    assert 3619.0 < sig_sell.sl <= 3624.0
+
+
+def test_liquidity_trap_strategy_live_vwam_integration() -> None:
+    cfg = _base_config()
+    strat = LiquidityTrapStrategy(cfg)
+    assert strat.vwam_patterns is True and strat.allow_naive_bounce is False
+    base = datetime(2026, 11, 30, 12, 0)
+    seq = [
+        (3628.5, 3630.0, 3628.0, 3628.2),
+        (3628.2, 3628.4, 3624.5, 3624.8),
+        (3624.8, 3625.0, 3622.0, 3622.4),
+        (3622.4, 3627.2, 3622.3, 3626.8),
+        (3626.8, 3626.9, 3623.0, 3623.5),
+        (3623.5, 3629.6, 3623.4, 3629.4),
+        (3629.4, 3629.9, 3628.5, 3628.7),  # red trap -> W-wait
+        (3628.7, 3631.4, 3628.6, 3631.0),  # breach -> BUY
+    ]
+    strat.builder.candles = [_c(base, i, o, h, l, c) for i, (o, h, l, c) in enumerate(seq[:7])]
+    strat._refresh_zones()
+    assert strat.evaluate(3628.7) is None
+    assert "W-wait" in strat.summary_text()
+
+    strat.builder.candles.append(_c(base, 7, *seq[7]))
+    strat._refresh_zones()
+    sig = strat.evaluate(3631.0)
+    assert sig is not None and sig.side == "buy" and "w-pattern-breach-buy" in sig.reason
+
+
+def test_vwam_blocks_naive_bounce_and_swift_exit_ignores_tiny_spread() -> None:
+    cfg = _base_config()
+    strat = LiquidityTrapStrategy(cfg)
+    base = datetime(2026, 11, 30, 12, 0)
+    # 2 consecutive red candles at resistance (retail bounce): V needs green->red single candle,
+    # and allow_naive_bounce=False must NOT fade it into a retail SELL!
+    strat.builder.candles = [
+        _c(base, 0, 3620.0, 3623.0, 3619.5, 3622.5),
+        _c(base, 1, 3622.5, 3626.0, 3622.0, 3625.5),
+        _c(base, 2, 3629.5, 3630.0, 3627.5, 3628.0),
+        _c(base, 3, 3628.0, 3628.5, 3625.5, 3626.0),
+        _c(base, 4, 3626.0, 3628.8, 3625.8, 3628.5),
+        _c(base, 5, 3629.4, 3629.9, 3628.2, 3628.4),
+        _c(base, 6, 3628.4, 3628.7, 3627.4, 3627.6),
+    ]
+    strat._refresh_zones()
+    assert strat.evaluate(3627.6) is None
+
+    # Strict TP/SL fidelity must NEVER early-close a trade before TP/SL
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, _ = _make_engine(tmp)
+        candle_count = {"n": 13}
+        engine.candle_count_fn = lambda: candle_count["n"]
+        trade = Trade("buy", 3621.50, 3636.50, 3618.50, 0.01, "2026-11-30T12:00:00", swift_exit_candles=3, entry_candle_idx=10)
+        assert engine._check_swift_candle_exit(trade, 3621.60) is None
+        assert engine._check_swift_candle_exit(trade, 3622.20) is None
+
+
+def test_wick_trendline_color_irrelevant_and_double_trap_resistance_sell() -> None:
+    base = datetime(2026, 11, 30, 14, 0)
+    # Anchor 1 (idx 0): RED candle highest wick 3628.0
+    # Anchor 2 (idx 2): GREEN candle highest wick 3630.0 (color irrelevant; slope +1.0/candle)
+    candles_wait = [
+        _c(base, 0, 3627.0, 3628.0, 3625.0, 3625.5),  # red Anchor 1
+        _c(base, 1, 3625.5, 3626.0, 3623.0, 3624.5),
+        _c(base, 2, 3624.5, 3630.0, 3624.3, 3629.0),  # green Anchor 2
+        _c(base, 3, 3629.0, 3629.2, 3625.0, 3626.5),  # pull away below line (3631.0)
+        _c(base, 4, 3626.5, 3631.0, 3626.4, 3630.8),  # return toward 3rd test
+        _c(base, 5, 3631.5, 3632.9, 3631.0, 3631.8),  # Phase 1 retail red bait @ line=3633.0 -> HOLD!
+    ]
+    lines = detect_wick_trendlines(candles_wait)
+    assert any(ln.kind == "resistance" and ln.idx1 == 0 and ln.idx2 == 2 for ln in lines)
+
+    note: list[str] = []
+    sig_wait, _ = detect_liquidity_trap_signal(
+        candles_wait, [], current_price=3631.8, allow_vwam=True, allow_bounce=False,
+        allow_trendlines=True, status_note=note,
+    )
+    assert sig_wait is None
+    assert note == ["3rd-test-wait"]
+
+    # Phase 2-3 upward sweep past line(6)=3634.0 -> Phase 4 violent red snap-back below line(7)=3635.0
+    candles_full = candles_wait + [
+        _c(base, 6, 3631.8, 3635.2, 3631.7, 3634.5),  # sweep + breakout long bait
+        _c(base, 7, 3634.5, 3634.8, 3631.2, 3631.6),  # violent Phase 4 reversal -> SELL
+    ]
+    sig_sell, _ = detect_liquidity_trap_signal(
+        candles_full, [], current_price=3631.6, allow_vwam=True, allow_bounce=False, allow_trendlines=True
+    )
+    assert sig_sell is not None and sig_sell.side == "sell"
+    assert "double-trap-resistance-sell" in sig_sell.reason
+    assert sig_sell.sl == 3635.50  # 3635.2 + 0.30 wick buffer
+    assert abs((3631.6 - sig_sell.tp) - 5.0 * (sig_sell.sl - 3631.6)) < 0.05
+
+
+def test_wick_trendline_double_trap_support_buy() -> None:
+    base = datetime(2026, 11, 30, 14, 0)
+    # Anchor 1 (idx 0): RED candle lowest wick 3620.0; Anchor 2 (idx 2): GREEN lowest wick 3621.0
+    candles_wait = [
+        _c(base, 0, 3623.0, 3623.5, 3620.0, 3621.0),  # red Anchor 1
+        _c(base, 1, 3621.0, 3626.0, 3622.0, 3625.5),  # bounce low above Anchor 2
+        _c(base, 2, 3625.5, 3626.0, 3621.0, 3625.0),  # green Anchor 2
+        _c(base, 3, 3625.0, 3627.0, 3624.0, 3626.0),  # bounce above line(3)=3621.5
+        _c(base, 4, 3626.0, 3626.1, 3622.5, 3622.7),
+        _c(base, 5, 3622.6, 3623.4, 3622.55, 3623.1), # Phase 1 green bait @ line(5)=3622.5 -> HOLD!
+    ]
+    note: list[str] = []
+    sig_wait, _ = detect_liquidity_trap_signal(
+        candles_wait, [], current_price=3623.1, allow_vwam=True, allow_bounce=False,
+        allow_trendlines=True, status_note=note,
+    )
+    assert sig_wait is None
+    assert note == ["3rd-test-wait"]
+
+    candles_full = candles_wait + [
+        _c(base, 6, 3623.1, 3623.2, 3621.4, 3621.7),  # sweep below line(6)=3623.0
+        _c(base, 7, 3621.7, 3625.5, 3621.6, 3625.0),  # Phase 4 violent reversal above line(7)=3623.5 -> BUY
+    ]
+    sig_buy, _ = detect_liquidity_trap_signal(
+        candles_full, [], current_price=3625.0, allow_vwam=True, allow_bounce=False, allow_trendlines=True
+    )
+    assert sig_buy is not None and sig_buy.side == "buy"
+    assert "double-trap-support-buy" in sig_buy.reason
+    assert sig_buy.sl == 3621.10  # 3621.4 - 0.30 wick buffer
+    assert abs((sig_buy.tp - 3625.0) - 5.0 * (3625.0 - sig_buy.sl)) < 0.05
+
+
+def test_spread_guard_blocks_high_spread_in_agent_loop() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["trading"]["poll_seconds"] = 0.01
+        cfg["trading"]["max_spread"] = 0.60
+        a = agent.Agent(PROJECT_ROOT / "config.yaml")
+        a.config = cfg
+        a.state = AgentState(cfg)
+        a.voice = FakeVoice()  # type: ignore
+        a.journal = Journal(Path(tmp) / "spread.jsonl")
+        a.news = NewsFilter.from_events(cfg, [])
+
+        class _WideSpreadTerminal(FakeTerminal):
+            def __init__(self) -> None:
+                super().__init__()
+                self.polls = 0
+
+            def get_spread(self) -> float:
+                self.polls += 1
+                if self.polls >= 2:
+                    a.state.request_stop()
+                return 1.25  # wider than 0.60 max_spread
+
+        term = _WideSpreadTerminal()
+        term.mid_prices = [3630.0] * 5
+        a._lock_path = Path(tmp) / "agent.lock"
+        a.state.set_ai(False)
+        a.terminal = term  # type: ignore
+        a.engine = TradeEngine(cfg, a.state, term, a.journal, a.voice)
+        a._loop()
+        assert term.clicked_sides == []
+        assert "high spread" in a.state.status.lower()
+
+
+def test_fake_retest_90_percent_trap_resistance_and_support() -> None:
+    base = datetime(2026, 11, 30, 15, 0)
+    # Resistance Fake Retest (SELL): Anchor1=3630.0, Anchor2=3630.0 -> Breakout -> Dip -> Green Retest -> Flush SELL
+    candles_res = [
+        _c(base, 0, 3628.0, 3630.0, 3627.5, 3628.5),  # Anchor 1 R=3630.0
+        _c(base, 1, 3628.5, 3628.7, 3626.0, 3626.5),
+        _c(base, 2, 3626.5, 3630.0, 3626.4, 3628.0),  # Anchor 2 R=3630.0
+        _c(base, 3, 3628.0, 3628.5, 3627.0, 3628.2),
+        _c(base, 4, 3628.2, 3631.5, 3628.1, 3631.0),  # Phase 1 green breakout > 3630.15
+        _c(base, 5, 3631.0, 3631.2, 3629.7, 3630.1),  # Phase 2 red sweep dip to level
+        _c(base, 6, 3630.1, 3631.4, 3630.05, 3630.8), # Phase 3 green retest (90% trap) cleanly touching <= +0.35
+        _c(base, 7, 3630.8, 3630.9, 3628.9, 3629.1),  # Phase 4 red breakdown < 3629.85 -> SELL!
+    ]
+    sig_sell, key_sell = detect_liquidity_trap_signal(
+        candles_res, [], current_price=3629.1,
+        allow_vwam=True, allow_bounce=False, allow_trendlines=True, allow_fake_retest=True,
+    )
+    assert sig_sell is not None and key_sell is not None
+    assert sig_sell.side == "sell" and "fake-retest-sell" in sig_sell.reason
+    assert sig_sell.sl == 3631.80  # 3631.5 + 0.30 wick buffer (<= $5 risk)
+    assert abs((3629.1 - sig_sell.tp) - 5.0 * (sig_sell.sl - 3629.1)) < 0.05
+
+    # Support Fake Breakdown Retest (BUY): Anchor1=3620.0, Anchor2=3620.0 -> Breakdown -> Bounce -> Red Retest -> Flush BUY
+    candles_sup = [
+        _c(base, 0, 3622.0, 3622.5, 3620.0, 3621.5),  # Anchor 1 S=3620.0
+        _c(base, 1, 3621.5, 3624.0, 3621.3, 3623.5),
+        _c(base, 2, 3623.5, 3623.6, 3620.0, 3622.0),  # Anchor 2 S=3620.0
+        _c(base, 3, 3622.0, 3623.0, 3621.8, 3621.9),
+        _c(base, 4, 3621.9, 3622.0, 3618.5, 3619.0),  # Phase 1 red breakdown < 3619.85
+        _c(base, 5, 3619.0, 3620.3, 3618.8, 3619.9),  # Phase 2 green sweep bounce
+        _c(base, 6, 3619.9, 3620.05, 3618.7, 3619.2), # Phase 3 red retest closing < 3620.0 (90% sellers trap)
+        _c(base, 7, 3619.2, 3621.2, 3619.1, 3620.9),  # Phase 4 green flush > 3620.15 -> BUY!
+    ]
+    sig_buy, key_buy = detect_liquidity_trap_signal(
+        candles_sup, [], current_price=3620.9,
+        allow_vwam=True, allow_bounce=False, allow_trendlines=True, allow_fake_retest=True,
+    )
+    assert sig_buy is not None and key_buy is not None
+    assert sig_buy.side == "buy" and "fake-retest-buy" in sig_buy.reason
+    assert sig_buy.sl == 3618.20  # 3618.5 - 0.30 wick buffer
+    assert abs((sig_buy.tp - 3620.9) - 5.0 * (3620.9 - sig_buy.sl)) < 0.05
+
+
+def test_spatial_gap_rejects_incomplete_touch() -> None:
+    base = datetime(2026, 11, 30, 15, 0)
+    # Leaves 0.45 spatial gap below 3630.0 (> max_spatial_gap=0.35) -> must NOT count as valid 3rd-test touch!
+    candles_gap = [
+        _c(base, 0, 3628.0, 3630.0, 3627.5, 3628.5),
+        _c(base, 1, 3628.5, 3628.7, 3626.0, 3626.5),
+        _c(base, 2, 3626.5, 3630.0, 3626.4, 3628.0),
+        _c(base, 3, 3628.0, 3628.2, 3625.5, 3626.2),
+        _c(base, 4, 3626.2, 3629.55, 3626.0, 3629.0),  # 0.45 gap < 3630.0
+        _c(base, 5, 3629.0, 3629.55, 3628.0, 3628.2),  # 0.45 gap -> spatial gap unclosed!
+    ]
+    note: list[str] = []
+    sig, _ = detect_liquidity_trap_signal(
+        candles_gap, [], current_price=3628.2,
+        max_spatial_gap=0.35, allow_vwam=True, allow_bounce=False,
+        allow_trendlines=True, allow_fake_retest=True, status_note=note,
+    )
+    assert sig is None
+    assert note == []
+
+
+def test_late_second_candle_entry_forbidden_until_fresh_open() -> None:
+    cfg = _base_config()
+    strat = LiquidityTrapStrategy(cfg)
+    base = datetime(2026, 11, 30, 15, 0)
+    # Build closed W-pattern right up to breach at 15:04 candle
+    seq = [
+        (3628.5, 3630.0, 3628.0, 3628.2),
+        (3628.2, 3628.4, 3624.5, 3624.8),
+        (3624.8, 3625.0, 3622.0, 3622.4),
+        (3622.4, 3627.2, 3622.3, 3626.8),
+        (3626.8, 3626.9, 3623.0, 3623.5),
+        (3623.5, 3629.6, 3623.4, 3629.4),
+        (3629.4, 3629.9, 3628.5, 3628.7),
+    ]
+    strat.builder.candles = [_c(base, i, o, h, l, c) for i, (o, h, l, c) in enumerate(seq)]
+    strat._refresh_zones()
+
+    # Open 15:07 candle and simulate tick arriving late at second 55 (forbidden zone >= 48s)
+    strat.on_price(3628.7, now=base + timedelta(minutes=7, seconds=5))
+    strat.on_price(3631.4, now=base + timedelta(minutes=7, seconds=20))
+    strat.on_price(3631.0, now=base + timedelta(minutes=7, seconds=55))
+    # Close 15:07 cleanly inside builder so signal is ready, while current tick is at 15:08:55!
+    strat.on_price(3631.0, now=base + timedelta(minutes=8, seconds=55))
+    assert strat.evaluate() is None
+    assert strat.pattern_note == "late-sec-wait"
+
+    # Next tick at fresh second 2 of 15:08 (or second 2 of 15:09) clears late-sec block cleanly
+    sig = strat.evaluate(3631.0, now=base + timedelta(minutes=8, seconds=2))
+    assert sig is not None and sig.side == "buy" and "w-pattern-breach-buy" in sig.reason
+
+
+def test_candle_builder_cache_persistence_and_stale_gap_prune() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "candles_cache.jsonl"
+        b1 = CandleBuilder(candle_seconds=60, cache_path=cache)
+        now_base = datetime.now().replace(second=0, microsecond=0) - timedelta(minutes=12)
+        # Write 1 old session block (>40 min gap) + 6 fresh contiguous candles ending 2m ago
+        old_start = now_base - timedelta(minutes=55)
+        for p, dt in [(3600.0, old_start), (3601.0, old_start + timedelta(minutes=1))]:
+            b1._append_cache(Candle(dt, p, p + 1, p - 0.5, p + 0.5))
+        for i in range(6):
+            dt = now_base + timedelta(minutes=i * 2)
+            b1.update(3620.0 + i, now=dt)
+        b1.update(3626.0, now=now_base + timedelta(minutes=12))  # closes 6th candle
+        assert cache.exists()
+
+        b2 = CandleBuilder(candle_seconds=60, cache_path=cache)
+        # Old gap >20 min is pruned; recent 6 contiguous candles reload automatically
+        assert len(b2.candles) == 6
+        assert b2.candles[0].timestamp >= now_base
+
+        # LiquidityTrapStrategy seeded from cache populates zones without re-firing old candle
+        cfg = _base_config()
+        strat = LiquidityTrapStrategy(cfg, cache_path=cache)
+        assert len(strat.builder.candles) == 6
+        assert strat.evaluate(3625.0) is None  # old cached last candle does not spuriously fire
+
+
+def test_agent_lock_clears_dead_pid_when_enabled() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        lock_file = Path(tmp) / "agent.lock"
+        # Simulate crash left by dead PID 999999 (<60s old)
+        lock_file.write_text("999999", encoding="utf-8")
+        assert agent._take_lock(lock_file, check_dead_pid=True) is True
+        assert lock_file.read_text(encoding="utf-8") == str(os.getpid())
+
+        # Live PID cannot be evicted even with check_dead_pid=True (unless same PID)
+        assert agent._take_lock(lock_file, pid=os.getpid() + 1, check_dead_pid=True) is False
+
+
+def test_risk_panel_auto_start_flag_from_config() -> None:
+    from risk_panel import RiskPanel
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    panel = RiskPanel(cfg, state, on_start=lambda: None, on_kill=lambda: None)
+    try:
+        assert panel.auto_start is True
+        panel2 = RiskPanel(cfg, state, on_start=lambda: None, on_kill=lambda: None, auto_start=False)
+        assert panel2.auto_start is False
+        panel2.root.destroy()
+    finally:
+        panel.root.destroy()
+
+
+def test_fflc_chop_and_half_wick_15m_locking() -> None:
+    base = datetime(2026, 11, 30, 10, 0)
+    fflc = [
+        _c(base, 0, 3620.0, 3621.0, 3619.5, 3620.5),  # green
+        _c(base, 1, 3620.5, 3620.8, 3619.8, 3620.0),  # red
+        _c(base, 2, 3620.0, 3621.2, 3619.9, 3620.9),  # green
+        _c(base, 3, 3620.9, 3621.0, 3620.0, 3620.2),  # red
+    ]
+    assert is_fflc_chop(fflc, min_window=4) is True
+    assert detect_levels(fflc, min_candles=2) == []
+
+    z = DualZone("support", body_line=3620.6, wick_line=3620.0, start_idx=0, end_idx=1, candle_count=2)
+    assert z.half_wick == 3620.3
+
+    # Feed 65 minutes so 4+ M15 candles exist -> locks macro_tf strictly to '15M'
+    cfg = _base_config()
+    strat = LiquidityTrapStrategy(cfg)
+    for m in range(66):
+        price = 3620.0 + ((m // 15) % 2) * 4.0 + (m % 5) * 0.2
+        strat.on_price(price, now=base + timedelta(minutes=m))
+    assert strat.macro_tf == "15M"
+
+
+def test_break_and_retest_continuation_buy_and_sell() -> None:
+    base = datetime(2026, 11, 30, 16, 0)
+    # 2 green candles create support zone (wick=3625.0, body=3625.5, half_wick=3625.25), then break -> retest -> sell
+    candles_sell = [
+        _c(base, 0, 3625.5, 3627.5, 3625.0, 3627.2),
+        _c(base, 1, 3627.2, 3629.0, 3627.0, 3628.8),
+        _c(base, 2, 3628.8, 3629.0, 3626.0, 3626.2),
+        _c(base, 3, 3626.2, 3626.3, 3624.1, 3624.3),  # Break below 3625.0
+        _c(base, 4, 3624.3, 3625.1, 3624.2, 3624.8),  # Retest holding below broken support
+        _c(base, 5, 3624.8, 3624.9, 3623.3, 3623.5),  # Continuation red < c_ret.low -> SELL!
+    ]
+    zones_s = detect_dual_zones(candles_sell)
+    sig_s, key_s = detect_liquidity_trap_signal(
+        candles_sell, zones_s, current_price=3623.5,
+        allow_vwam=True, allow_bounce=False, allow_break_retest=True, stagnation_exit_candles=4,
+    )
+    assert sig_s is not None and key_s is not None
+    assert sig_s.side == "sell" and "break-retest-sell" in sig_s.reason
+    assert sig_s.stagnation_exit_candles == 4
+    assert sig_s.sl == 3625.40  # 3625.1 + 0.30
+    assert abs((3623.5 - sig_s.tp) - 5.0 * (sig_s.sl - 3623.5)) < 0.05
+
+    # 2 red candles create resistance zone (wick=3630.0, body=3629.5, half_wick=3629.75), then break -> retest -> buy
+    candles_buy = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),
+        _c(base, 1, 3628.0, 3628.2, 3626.2, 3626.5),
+        _c(base, 2, 3626.5, 3629.2, 3626.4, 3629.0),
+        _c(base, 3, 3629.0, 3630.8, 3628.9, 3630.6),  # Break above 3630.0
+        _c(base, 4, 3630.6, 3630.7, 3629.9, 3630.1),  # Retest holding above broken resistance
+        _c(base, 5, 3630.1, 3631.6, 3630.0, 3631.4),  # Continuation green > c_ret.high -> BUY!
+    ]
+    zones_b = detect_dual_zones(candles_buy)
+    sig_b, key_b = detect_liquidity_trap_signal(
+        candles_buy, zones_b, current_price=3631.4,
+        allow_vwam=True, allow_bounce=False, allow_break_retest=True, stagnation_exit_candles=4,
+    )
+    assert sig_b is not None and key_b is not None
+    assert sig_b.side == "buy" and "break-retest-buy" in sig_b.reason
+    assert sig_b.sl == 3629.60  # 3629.9 - 0.30
+    assert abs((sig_b.tp - 3631.4) - 5.0 * (3631.4 - sig_b.sl)) < 0.05
+
+
+def test_strict_tpsl_fidelity_never_early_closes_or_moves_sl_before_50pct() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        candle_count = {"n": 10}
+        engine.candle_count_fn = lambda: candle_count["n"]
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,630.00", "numbers": [0.01, 3630.00]}]
+        trade = engine.open_trade(
+            "buy", reason="break-retest-buy", tp=3650.00, sl=3625.00,
+            swift_exit_candles=3, stagnation_exit_candles=4,
+        )
+        assert trade is not None and trade.tp == 3650.00 and trade.sl == 3625.00
+
+        # Moves into drawdown (-0.70) for 5 candles -> strict fidelity MUST NOT early-close; then hits SL faithfully
+        term.mid_prices = [3629.30, 3629.20, 3629.40, 3629.10, 3624.80]
+        def _mid_step() -> float:
+            candle_count["n"] += 1
+            return term.mid_prices.pop(0) if len(term.mid_prices) > 1 else term.mid_prices[0]
+
+        term.get_mid_price = _mid_step  # type: ignore
+        result = engine.monitor_trade(trade)
+        assert result == "closed-sl"
+        assert term.modified_sls == []  # SL never moved closer without 50% trailing or user approval
+
+
+def test_unenticed_consecutive_red_breakdown_and_green_breakout_reversal() -> None:
+    base = datetime(2026, 11, 30, 17, 0)
+    # Consecutive 2 RED candles break support (wick=3625.0, body=3625.5) with zero green counter-candle -> next GREEN reverses -> BUY!
+    candles_buy = [
+        _c(base, 0, 3625.5, 3627.5, 3625.0, 3627.0),  # support green 1
+        _c(base, 1, 3627.0, 3628.0, 3626.8, 3627.8),  # support green 2
+        _c(base, 2, 3625.4, 3625.45, 3624.4, 3624.5), # RED break 1
+        _c(base, 3, 3624.5, 3624.6, 3623.6, 3623.8),  # RED break 2 (< 3624.85, un-enticed!)
+        _c(base, 4, 3623.8, 3625.6, 3623.7, 3625.3),  # GREEN snaps back above 3625.0 -> BUY
+    ]
+    zones_b = detect_dual_zones(candles_buy)
+    sig_b, key_b = detect_liquidity_trap_signal(
+        candles_buy, zones_b, current_price=3625.3,
+        allow_vwam=True, allow_bounce=False, allow_unenticed_reversal=True,
+    )
+    assert sig_b is not None and key_b is not None
+    assert sig_b.side == "buy" and "unenticed-reversal-buy" in sig_b.reason
+    assert sig_b.sl == 3623.30  # 3623.6 - 0.30
+
+    # Symmetric: consecutive 2 GREEN candles break resistance (wick=3630.0, body=3629.5) -> RED reversal -> SELL!
+    candles_sell = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),  # res red 1
+        _c(base, 1, 3628.0, 3628.2, 3627.0, 3627.4),  # res red 2
+        _c(base, 2, 3629.6, 3630.6, 3629.55, 3630.5), # GREEN break 1
+        _c(base, 3, 3630.5, 3631.4, 3630.4, 3631.2),  # GREEN break 2 (> 3630.15, un-enticed!)
+        _c(base, 4, 3631.2, 3631.3, 3629.5, 3629.7),  # RED snaps back below 3630.0 -> SELL
+    ]
+    zones_s = detect_dual_zones(candles_sell)
+    sig_s, key_s = detect_liquidity_trap_signal(
+        candles_sell, zones_s, current_price=3629.7,
+        allow_vwam=True, allow_bounce=False, allow_unenticed_reversal=True,
+    )
+    assert sig_s is not None and key_s is not None
+    assert sig_s.side == "sell" and "unenticed-reversal-sell" in sig_s.reason
+    assert sig_s.sl == 3631.70  # 3631.4 + 0.30
+
+
+def test_level_to_level_tp_shave_ahead_of_opposing_barrier() -> None:
+    base = datetime(2026, 11, 30, 17, 30)
+    # Distant opposing resistance barrier at half_wick=3640.0 sits ahead of 1:5 TP (3644.0)
+    # BUY @ 3621.50, SL = 3617.00 (sl_dist=4.50, 1:5 TP=3644.00) -> shaved by $2.00 to 3638.00!
+    candles = [
+        _c(base, 0, 3640.0, 3640.2, 3638.0, 3638.5),  # red 1
+        _c(base, 1, 3638.5, 3638.7, 3635.0, 3635.5),  # red 2 -> resistance half_wick = (3640.0+3640.2)/2 -> let's use exact:
+    ]
+    # Construct exact DualZone opposing barrier alongside support sweep setup:
+    candles_s = [
+        _c(base, 0, 3629.5, 3630.0, 3627.5, 3628.0),
+        _c(base, 1, 3628.0, 3628.2, 3624.5, 3625.0),
+        _c(base, 2, 3620.5, 3623.0, 3620.0, 3622.5),  # Support wick=3620.0, body=3620.5
+        _c(base, 3, 3622.5, 3625.0, 3622.0, 3624.5),
+        _c(base, 4, 3624.5, 3624.8, 3621.0, 3621.2),
+        _c(base, 5, 3621.2, 3621.4, 3617.5, 3618.2),  # sweep low 3617.5 -> SL=3617.20 (dist=4.30 -> 1:5 TP=3643.00)
+        _c(base, 6, 3618.2, 3621.8, 3618.0, 3621.5),  # snap back -> BUY @ 3621.50
+    ]
+    zones = detect_dual_zones(candles_s) + [
+        DualZone("resistance", body_line=3640.0, wick_line=3640.0, start_idx=0, end_idx=1, candle_count=2)
+    ]
+    sig, _ = detect_liquidity_trap_signal(
+        candles_s, zones, current_price=3621.5, level_tp_offset=2.00
+    )
+    assert sig is not None and sig.side == "buy"
+    assert sig.sl == 3617.20
+    assert sig.tp == 3638.00  # shaved $2.00 ahead of 3640.00 opposing barrier (vs uncapped 3643.00)
+
+
+def test_strict_fidelity_trailing_only_at_50pct_and_confirmed_changes_only() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        trade = Trade("buy", 3620.00, 3640.00, 3616.00, 0.01, "2026-11-30T17:00:00")
+        # 25% of 20.0 (+5.0 = 3625) must NOT pull SL closer under strict fidelity; only 50%+ trails SL to 3626.00!
+        term.mid_prices = [3625.00, 3630.50, 3640.50]
+        result = engine.monitor_trade(trade)
+        assert result == "closed-tp"
+        assert trade.trailing_on is True
+        assert term.modified_sls == [3626.00]
+        events = [r["event"] for r in journal.read_all()]
+        assert events == ["trail", "close"]
+
+        # Confirmed-only guard: refuses without user_confirmed=True
+        t2 = Trade("buy", 3620.00, 3640.00, 3616.00, 0.01, "2026-11-30T17:10:00")
+        assert engine.apply_confirmed_tp_change(t2, 3645.00, user_confirmed=False) is False
+        assert t2.tp == 3640.00
+        assert engine.apply_confirmed_tp_change(t2, 3645.00, user_confirmed=True) is True
+        assert t2.tp == 3645.00
+
+
+def test_risk_panel_guide_button_and_dialog() -> None:
+    from risk_panel import RiskPanel
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    panel = RiskPanel(cfg, state, on_start=lambda: None, on_kill=lambda: None)
+    try:
+        assert panel.canvas.itemcget(panel._guide_btn_ids["txt"], "text") == "? Guide"
+        panel.open_guide()
+        assert panel._guide_win is not None and panel._guide_win.winfo_exists()
+        body = panel._guide_body_text()
+        assert "QUICK USER GUIDE" in body and "KILL SWITCH" in body and "W-wait" in body
+        panel.close_guide()
+        assert panel._guide_win is None
+    finally:
+        panel._on_window_close()
+
+
+def test_ai_advisor_parse_payload_approve_veto_and_autonomous_bounds() -> None:
+    from ai_advisor import AIAdvisor, mask_api_key, parse_ai_decision, resolve_api_key, save_api_key
+    from strategy import TrapSignal
+
+    dec = parse_ai_decision(
+        "<think>Checking liquidity sweep.</think>\n```json\n"
+        '{"action": "approve", "confidence": 86, "tp": 3640.0, "sl": 3622.0, "reason": "Clean W-breach"}\n```'
+    )
+    assert dec.action == "APPROVE" and dec.confidence == 86 and dec.tp == 3640.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = _base_config()
+        cfg["ai"]["api_key"] = ""
+        save_api_key("nvapi-test-secret-9876", cfg, project_root=tmp_path)
+        assert resolve_api_key(cfg, project_root=tmp_path) == "nvapi-test-secret-9876"
+        assert mask_api_key("nvapi-test-secret-9876") == "***...9876"
+
+        strat = LiquidityTrapStrategy(cfg)
+        base = datetime(2026, 11, 30, 18, 0)
+        strat.builder.candles = [
+            _c(base, i, 3624.0 + (i % 2) * 0.5, 3625.5, 3623.0, 3624.5 + (i % 2) * 0.6)
+            for i in range(6)
+        ]
+        strat._refresh_zones()
+
+        advisor = AIAdvisor(cfg, project_root=tmp_path)
+        cand = TrapSignal("buy", "support", 3623.0, 5, 3638.0, 3622.0, "v-pattern-sweep-buy@3623.00", 3, 4)
+
+        class _FakeResp:
+            def __init__(self, content: str) -> None:
+                self._content = content
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"choices": [{"message": {"content": self._content}}]}
+
+        captured_urls: list[str] = []
+        captured_models: list[str] = []
+        captured_think: list[bool] = []
+
+        # 1) Approve rule setup
+        def _fake_approve(url: str, *, headers=None, json=None, timeout=None):  # noqa: ANN001
+            captured_urls.append(url)
+            captured_models.append(json["model"])
+            captured_think.append(bool(json.get("chat_template_kwargs", {}).get("enable_thinking")))
+            return _FakeResp('{"action": "APPROVE", "confidence": 85, "tp": null, "sl": null, "reason": "Strong sweep"}')
+
+        with patch("ai_advisor.requests.post", side_effect=_fake_approve):
+            sig_ok, meta_ok = advisor.evaluate(strat, 3625.0, cand, spread=0.20)
+        assert captured_urls == ["https://integrate.api.nvidia.com/v1/chat/completions"]
+        assert captured_models == ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+        assert captured_think == [False]
+        assert sig_ok is not None and "+ai(85%)" in sig_ok.reason and meta_ok["status"] == "approved"
+
+        # 1b) Fallback to alt_model on primary timeout/network exception
+        fallback_models: list[str] = []
+
+        def _fake_fallback(url: str, *, headers=None, json=None, timeout=None):  # noqa: ANN001
+            fallback_models.append(json["model"])
+            if len(fallback_models) == 1:
+                import requests as _req
+                raise _req.Timeout("slow primary")
+            return _FakeResp('{"action": "APPROVE", "confidence": 81, "tp": null, "sl": null, "reason": "Bolt fallback"}')
+
+        with patch("ai_advisor.requests.post", side_effect=_fake_fallback):
+            sig_fb, meta_fb = advisor.evaluate(strat, 3625.0, cand, spread=0.20)
+        assert fallback_models == ["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3.5-bolt-e4b"]
+        assert sig_fb is not None and meta_fb["status"] == "approved"
+
+        # 2) Veto rule setup
+        with patch("ai_advisor.requests.post", return_value=_FakeResp('{"action": "WAIT", "confidence": 40, "reason": "Trap risk"}')):
+            sig_veto, meta_veto = advisor.evaluate(strat, 3625.0, cand, spread=0.20)
+        assert sig_veto is None and meta_veto["status"] == "vetoed"
+
+        # 3) Autonomous high-confidence BUY within $5 SL bound
+        advisor._last_consulted_marker = None
+        with patch("ai_advisor.requests.post", return_value=_FakeResp('{"action": "BUY", "confidence": 82, "tp": 3640.0, "sl": 3622.0, "reason": "Fakeout"}')):
+            sig_auto, meta_auto = advisor.evaluate(strat, 3625.0, None, spread=0.20)
+        assert sig_auto is not None and sig_auto.side == "buy" and sig_auto.sl == 3622.0
+        assert meta_auto["status"] == "ai-entry"
+
+        # 4) Reject autonomous signal if AI SL exceeds $5 ceiling
+        strat.builder.candles.append(_c(base, 6, 3625.0, 3626.0, 3624.5, 3625.5))
+        with patch("ai_advisor.requests.post", return_value=_FakeResp('{"action": "BUY", "confidence": 90, "tp": 3660.0, "sl": 3615.0, "reason": "Too wide"}')):
+            sig_bad, meta_bad = advisor.evaluate(strat, 3625.0, None, spread=0.20)
+        assert sig_bad is None and meta_bad["status"] == "rejected-bounds"
+
+
+def test_ai_advisor_panel_toggle_and_key_dialog() -> None:
+    from risk_panel import RiskPanel
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    panel = RiskPanel(cfg, state, on_start=lambda: None, on_kill=lambda: None)
+    try:
+        assert state.ai_on is True
+        panel.toggle_ai()
+        assert state.ai_on is False
+        assert panel.canvas.itemcget(panel._ai_key_btn_ids["txt"], "text") == "AI Key"
+        guide_txt = panel._guide_body_text()
+        assert "QAMAR AI" in guide_txt
+        panel_src = (PROJECT_ROOT / "risk_panel.py").read_text(encoding="utf-8")
+        assert "nvidia" not in panel_src.lower()
+        assert "nemotron" not in panel_src.lower()
+        assert "nvapi" not in panel_src.lower()
+        with tempfile.TemporaryDirectory() as tmp:
+            panel.open_ai_key_dialog(project_root=Path(tmp))
+            assert panel._ai_win is not None and panel._ai_win.winfo_exists()
+            panel.close_ai_key_dialog()
+            assert panel._ai_win is None
+    finally:
+        panel._on_window_close()
+
+
+def test_mtf_all_timeframes_intrabar_and_non_empty_sr() -> None:
+    cfg = _base_config()
+    strat = LiquidityTrapStrategy(cfg)
+    base = datetime(2026, 11, 30, 10, 0)
+    # Build 65+ minutes including 2-candle swings so S: and R: are both populated even when 15M locks
+    for m in range(66):
+        dt = base + timedelta(minutes=m)
+        if m < 30:
+            o, c = 3642.0 - (m * 0.25), 3641.2 - (m * 0.25)
+        elif m < 62:
+            o, c = 3634.5 - ((m - 30) * 0.15), 3634.8 - ((m - 30) * 0.15)
+        elif m < 64:
+            o, c = 3628.0 + (m - 62) * 1.1, 3629.5 + (m - 62) * 1.1
+        else:
+            o, c = 3631.8, 3631.0 - (m - 64) * 0.4
+        strat.on_price(o, now=dt + timedelta(seconds=5))
+        strat.on_price(c, now=dt + timedelta(seconds=50))
+    assert strat.macro_tf == "15M"
+    summary = strat.summary_text()
+    assert "S:-" not in summary and "R:-" not in summary
+
+    # Live intrabar trigger: sweep below W pattern or M5/M1 turning zone without waiting 60s for candle close
+    strat2 = LiquidityTrapStrategy(cfg)
+    seq = [
+        (3628.5, 3630.0, 3628.0, 3628.2),
+        (3628.2, 3628.4, 3624.5, 3624.8),
+        (3624.8, 3625.0, 3622.0, 3622.4),
+        (3622.4, 3627.2, 3622.3, 3626.8),
+        (3626.8, 3626.9, 3623.0, 3623.5),
+        (3623.5, 3629.6, 3623.4, 3629.4),
+        (3629.4, 3629.9, 3628.5, 3628.7),
+    ]
+    strat2.builder.candles = [_c(base, i, o, h, l, c) for i, (o, h, l, c) in enumerate(seq)]
+    strat2._refresh_zones()
+    # Feed live tick inside forming minute 7 (second 10) breaking 3630 -> must fire immediately intrabar!
+    strat2.on_price(3628.7, now=base + timedelta(minutes=7, seconds=2))
+    strat2.on_price(3631.4, now=base + timedelta(minutes=7, seconds=10))
+    sig_intra = strat2.evaluate(now=base + timedelta(minutes=7, seconds=10))
+    assert sig_intra is not None and sig_intra.side == "buy"
+    assert "[1M]" in sig_intra.reason or "[5M]" in sig_intra.reason
+
+
+def test_live_voice_components_streaming_barge_in_and_narration() -> None:
+    import types
+    from live_voice import (
+        LiveVoiceEngine,
+        NeuralTTS,
+        StreamingSentenceBuffer,
+        build_grounded_narration_fallback,
+        is_stop_command,
+        sanitize_spoken_text,
+    )
+
+    # 1) Sentence splitter keeps prices like 3628.45 intact + strips non-Latin scripts
+    buf = StreamingSentenceBuffer()
+    s1 = buf.push("Gold abhi 3628.")
+    assert s1 == []
+    s2 = buf.push("45 par chal raha hai. Resistance ")
+    assert s2 == ["Gold abhi 3628.45 par chal raha hai."]
+    s3 = buf.push("3632.10 ke bilkul qareeb hai!")
+    assert s3 == ["Resistance 3632.10 ke bilkul qareeb hai!"]
+    assert sanitize_spoken_text("Gold \u092a\u094d\u0930\u093e\u0907\u0938 XAU/USD **3629.10** \u06c1\u06d2") == "Gold XAU/USD 3629.10 \u06c1\u06d2"
+    assert is_stop_command("Achha bas karo ab") is True
+    assert is_stop_command("Band karo bhai") is True
+    assert is_stop_command("Gold resistance touch karega kya?") is False
+
+    # 2) NeuralTTS single-voice Edge initialization (ur-PK-AsadNeural)
+    cfg = _base_config()
+    tts = NeuralTTS(cfg, project_root=PROJECT_ROOT)
+    assert tts.active_voice == "ur-PK-AsadNeural"
+    backend = tts.initialize(allow_download=False)
+    assert backend in ("edge", "console")
+
+    # 3) LiveVoiceEngine Q&A streaming + barge-in + grounded narration + stop command keeps trading alive
+    state = AgentState(cfg)
+    assert state.mic_on is False
+    state.set_mic(True)
+    state.set_running(True)
+    snap_state = {
+        "symbol": "XAU/USD",
+        "live_price": 3631.50,
+        "support_levels": [3628.20],
+        "resistance_levels": [3634.80],
+        "open_trade": {
+            "side": "buy",
+            "entry": 3629.00,
+            "tp": 3644.00,
+            "sl": 3629.25,
+            "volume": 0.01,
+            "breakeven_on": True,
+            "trailing_on": False,
+            "unrealized_points": 2.50,
+        },
+        "pattern_note": "",
+    }
+    fb = build_grounded_narration_fallback(snap_state)
+    assert "3629.0" in fb and "2.50" in fb and "3629.25" in fb
+
+    eng = LiveVoiceEngine(cfg, state, state_provider=lambda: snap_state, enable_audio_io=False)
+    spoken_log: list[str] = []
+    eng.tts.speak = lambda txt, **kw: spoken_log.append(txt) or True  # type: ignore
+    try:
+        # Mock streaming Nemotron chunks
+        def _fake_stream(*, user_text=None, snapshot=None, cancel_event=None, prompt_kind="chat", event_note=""):  # noqa: ANN001
+            yield "Gold abhi 3631.50 par chal raha hai."
+            yield "Mera buy trade 2.50 points profit mein hai."
+
+        eng.llm.stream_reply = _fake_stream  # type: ignore
+        keep_going = eng.handle_user_transcript("Gold ka haal batao?")
+        assert keep_going is True
+        deadline = time.monotonic() + 2.0
+        while len(spoken_log) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert any("3631.50" in line for line in spoken_log)
+
+        # Barge-in clears pending items cleanly
+        eng._speak_queue.put("Pending sentence 1")
+        eng.interrupt()
+        assert eng._cancel_speech.is_set() is True
+
+        # Voice stop phrase turns OFF voice call ONLY without stopping trading
+        assert eng.handle_user_transcript("band karo") is False
+        assert state.voice_on is False
+        assert state.stop_requested is False
+    finally:
+        eng.stop()
+
+
+def test_agent_voice_state_includes_active_trade_and_mtf() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["trading"]["auto_start"] = False
+        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl")
+        a.voice.stop()
+        a.voice = FakeVoice()  # type: ignore
+        base = datetime(2026, 12, 1, 10, 0)
+        for m in range(6):
+            a.strategy.on_price(3620.0 + m * 0.4, now=base + timedelta(minutes=m))
+        a.engine.active_trade = Trade("buy", 3621.00, 3636.00, 3618.00, 0.01, "2026-12-01T10:05:00", breakeven_on=True)
+        snap = a._build_voice_state()
+        assert snap["live_price"] == 3622.0
+        assert snap["open_trade"]["side"] == "buy"
+        assert snap["open_trade"]["unrealized_points"] == 1.0
+        assert snap["open_trade"]["breakeven_on"] is True
+        assert "5M" in snap["higher_timeframes"]
+
+        a.engine.active_trade = None
+        a._last_positions = [{"raw": "XAU/USD\nSell\n0.02\n3,637.55\n+28.00", "open_price": 3637.55, "has_tp": False, "has_sl": False}]
+        snap2 = a._build_voice_state()
+        assert snap2["open_trade"] is not None and snap2["open_trade"]["side"] == "sell"
+        assert snap2["open_trade"]["entry"] == 3637.55
+        assert snap2["open_trade"]["unrealized_points"] == round(3637.55 - 3622.0, 2)
+
+
+def test_bilingual_urdu_english_voice_routing_and_fallbacks() -> None:
+    from live_voice import BilingualTTS, roman_to_urdu_tts
+
+    s_ur = "Gold abhi tees sau untalis par hai, market support se upar ja rahi hai."
+    s_en = "Gold is breaking above resistance with strong bullish momentum."
+    urdu_script = roman_to_urdu_tts(s_ur)
+    assert "تیس" in urdu_script and "انتالیس" in urdu_script and "Gold" in urdu_script and "support" in urdu_script
+
+    cfg = _base_config()
+    with tempfile.TemporaryDirectory() as tmp:
+        tts = BilingualTTS(cfg, user_settings_path=Path(tmp) / "us.json")
+        tts.tts_retry_delay_seconds = 0.05  # speed up offline retry verification
+        called: list[tuple[str, str]] = []
+        tts._stream_edge_tts = lambda text, voice, **kw: called.append((voice, text)) or True  # type: ignore
+        tts._initialized = True
+
+        assert tts.speak(s_ur, enabled_fn=lambda: True) is True
+        assert tts.speak(s_en, enabled_fn=lambda: True) is True
+        assert all(v == "ur-PK-AsadNeural" for v, _ in called), f"Non-Asad voice used: {called}"
+
+        # Retries ONLY ur-PK-AsadNeural 2 times (3 calls total), queues deferred chunk without switching voice
+        attempts = {"n": 0}
+        tts = BilingualTTS(cfg, user_settings_path=Path(tmp) / "us2.json")
+        tts.tts_retry_delay_seconds = 0.02
+        tts._initialized = True
+
+        def _always_fail(txt: str, voice: str, **_kw):
+            attempts["n"] += 1
+            assert voice == "ur-PK-AsadNeural"
+            raise TimeoutError("edge temporary offline")
+
+        tts._fetch_edge_pcm = _always_fail  # type: ignore[method-assign]
+        res = tts.synthesize_chunk(s_ur)
+        assert res is None
+        assert attempts["n"] == 3, f"Expected 1 initial + 2 retries = 3 calls, got {attempts['n']}"
+        assert s_ur in tts.pop_deferred_chunks()
+
+
+def test_assistant_tools_live_queries_and_sandboxed_folder_read() -> None:
+    from assistant_tools import AssistantTools
+
+    cfg = _base_config()
+    tools = AssistantTools(cfg, project_root=PROJECT_ROOT, live_price_provider=lambda: {"live_price": 3639.0, "spread": 0.2})
+
+    t_res = tools.get_time()
+    assert t_res["timezone"] == "Asia/Karachi" and ":" in t_res["time_24h"]
+
+    g_res = tools.get_price("Gold")
+    assert g_res["price"] == 3639.0 and g_res["source"] == "Exness live terminal"
+
+    class _FakeHttpResp:
+        def __init__(self, data: dict) -> None:
+            self._d = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._d
+
+    with patch("assistant_tools.requests.get", return_value=_FakeHttpResp({"bitcoin": {"usd": 60123, "usd_24h_change": 1.5}})):
+        btc = tools.get_price("Bitcoin")
+    assert btc["price_usd"] == 60123
+
+    # Sandbox security: inside folder works; outside folder & secrets blocked
+    ls_res = tools.list_files(".")
+    assert "agent.py" in ls_res["entries"] and "ai_key.txt" not in ls_res["entries"]
+    assert "error" in tools.read_file("../outside.txt")
+    assert "error" in tools.read_file("ai_key.txt")
+    cfg_read = tools.read_file("config.yaml", 1, 20)
+    assert "content" in cfg_read and "nvapi-" not in cfg_read["content"]
+    assert "files" in tools.folder_map and "config_summary" in tools.folder_map
+
+
+def test_advisor_reasoned_mashwara_and_strict_user_confirmation() -> None:
+    from advisor import TradingAdvisor
+
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,625.00", "numbers": [0.01, 3625.00]}]
+        trade = engine.open_trade("buy", reason="test", tp=3645.00, sl=3621.00)
+        assert trade is not None
+        engine.active_trade = trade
+
+        adv = TradingAdvisor(_base_config())
+        snap = {
+            "live_price": 3628.20,
+            "bias": "bullish",
+            "support_levels": [3624.50],
+            "resistance_levels": [3628.80],
+            "recent_m1": [{"col": "green"}, {"col": "red"}],
+            "open_trade": {"side": "buy", "entry": 3625.00, "tp": 3645.00, "sl": 3621.00, "trailing_on": False},
+        }
+        item = adv.analyze_open_trade(snap)
+        assert item is not None and item.action == "close"
+        assert "kyunke" in item.message and "Kya main close kar doon?" in item.message
+        adv.pending_advice = item
+
+        # Advisor NEVER auto-executes when user says no or before confirmation
+        assert trade.status == "open" and term.closed_calls == 0
+        no_reply = adv.execute_confirmed_advice("nahi mat close karo", engine, live_price=3628.20)
+        assert no_reply is not None and term.closed_calls == 0 and trade.status == "open"
+
+        # User explicitly confirms -> executes cleanly
+        adv.pending_advice = item
+        yes_reply = adv.execute_confirmed_advice("haan close kar do", engine, live_price=3628.20)
+        assert yes_reply is not None and term.closed_calls == 1
+
+        # Config validation forbids disabling strict tpsl_fidelity
+        bad_cfg_path = Path(tmp) / "bad.yaml"
+        bad_cfg_path.write_text('trading:\n  tpsl_fidelity: "off"\n', encoding="utf-8")
+        try:
+            load_config(bad_cfg_path)
+            raise AssertionError("Expected strict tpsl_fidelity error")
+        except ValueError:
+            pass
+
+
+
+def test_bilingual_tts_cancel_skips_fallback_cleanly() -> None:
+    import threading
+    from live_voice import BilingualTTS
+
+    tts = BilingualTTS({"tts": {"engine": "edge", "voice": "ur-PK-AsadNeural"}})
+    tts._initialized = True
+    cancel = threading.Event()
+
+    def _interrupting_edge(*_a, **_kw) -> bool:
+        cancel.set()
+        raise RuntimeError("socket interrupted during barge-in")
+
+    tts._fetch_edge_pcm = _interrupting_edge  # type: ignore[method-assign]
+    ok = tts.speak("Gold abhi tees sau untalis par hai.", cancel_event=cancel, enabled_fn=None)
+    assert ok is False, "Interrupted Asad Edge TTS must return False without retries or fallback voice"
+    assert len(tts._deferred_chunks) == 0
+    assert tts.speak("Hello world", cancel_event=cancel) is False
+    assert tts._aborted(None, lambda: False) is True
+
+    from live_voice import _LIVE_TOOL_INTENT_RE
+
+    assert _LIVE_TOOL_INTENT_RE.search("Bitcoin ka price kya hai?")
+    assert _LIVE_TOOL_INTENT_RE.search("Karachi ka mausam kaisa hai?")
+    assert _LIVE_TOOL_INTENT_RE.search("Time kya hai?")
+    assert _LIVE_TOOL_INTENT_RE.search("Mere folder mein kya hai?")
+    assert not _LIVE_TOOL_INTENT_RE.search("Kya main abhi hold karoon?")
+
+
+def test_mic_toggle_releases_stream_and_blocks_utterances() -> None:
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine, LocalVADMic
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    assert state.mic_on is False
+    state.set_mic(True)
+
+    engine = LiveVoiceEngine(cfg, state, enable_audio_io=False)
+    try:
+        # Stop call thread from consuming queue prematurely by emptying on mic OFF
+        engine.set_mic_enabled(False)
+        before_q = engine._utterance_queue.qsize()
+        engine._enqueue_utterance(np.zeros(4800, dtype=np.float32))
+        assert engine._utterance_queue.qsize() == before_q, "Mic OFF must block utterances"
+
+        # Verify LocalVADMic genuinely releases sounddevice InputStream when mic_on becomes False
+        events: dict[str, int] = {"enter": 0, "exit": 0}
+        mic_active = {"on": True}
+
+        class _FakeStream:
+            def __enter__(self):
+                events["enter"] += 1
+                return self
+
+            def __exit__(self, *_a):
+                events["exit"] += 1
+
+            def read(self, n: int):
+                time.sleep(0.02)
+                return np.zeros((n, 1), dtype=np.int16), False
+
+        fake_sd = types.ModuleType("sounddevice")
+        fake_sd.InputStream = lambda **_kw: _FakeStream()  # type: ignore[attr-defined]
+
+        mic = LocalVADMic(
+            cfg,
+            on_utterance=lambda _x: None,
+            on_barge_in=lambda: None,
+            speaker_active=engine.tts.is_speaking,
+            active_fn=lambda: mic_active["on"],
+        )
+        with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+            mic.start()
+            deadline = time.monotonic() + 2.0
+            while events["enter"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert events["enter"] >= 1
+            mic_active["on"] = False
+            deadline = time.monotonic() + 2.0
+            while events["exit"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert events["exit"] >= 1, "Turning Mic OFF must close hardware InputStream"
+            mic.stop()
+            if mic._thread is not None:
+                mic._thread.join(timeout=2.0)
+    finally:
+        engine.stop()
+
+
+def test_voice_optimization_chunking_retry_fallback_and_anti_echo() -> None:
+    import threading
+    import numpy as np
+    from live_voice import BilingualTTS, LiveVoiceEngine, LocalVADMic, split_into_voice_chunks
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        vo = cfg["voice_optimization"]
+        assert vo["barge_in_min_voice_ms"] == 400
+        assert vo["barge_in_threshold_while_playing"] == "high"
+        assert vo["chunk_max_words"] == 15
+        assert vo["prefetch_next_chunk"] is True
+        assert vo["tts_retry"] == 2
+        assert vo["tts_retry_delay_seconds"] == 1.0
+        assert cfg["voice"]["silence_end_ms"] == 1200
+        assert vo["never_skip_chunk"] is True
+        assert vo["min_audio_buffer_ms"] == 1000
+        vo["voice_log_file"] = str(Path(tmp) / "voice_log.jsonl")
+
+        bad_vo = Path(tmp) / "bad_vo.yaml"
+        bad_vo.write_text("voice_optimization:\n  barge_in_min_voice_ms: 20\n", encoding="utf-8")
+        try:
+            load_config(bad_vo)
+            raise AssertionError("Expected error for barge_in_min_voice_ms < 100")
+        except ValueError:
+            pass
+
+        # Natural chunking: splits at full stop, comma, aur/lekin, preserves decimals & all words
+        long_text = (
+            "Gold abhi 3639.50 par chal raha hai aur support 3632.00 bilkul qareeb hai, "
+            "lekin resistance 3648.00 par strong pressure dikha raha hai aur candle close ka intezar hai."
+        )
+        chunks = split_into_voice_chunks(long_text, max_words=15)
+        assert len(chunks) >= 2
+        assert all(len(ch.split()) <= 15 for ch in chunks), f"Chunk exceeded 15 words: {chunks}"
+        assert "3639.50" in " ".join(chunks) and "3648.00" in " ".join(chunks)
+        assert " ".join(chunks).split() == long_text.split(), "Chunking must not drop any words"
+
+        # Anti-echo & 400ms+ gate over 5 minutes (10,000 x 30ms frames) of speaker bleed
+        mic = LocalVADMic(
+            cfg,
+            on_utterance=lambda _x: None,
+            on_barge_in=lambda: None,
+            speaker_active=threading.Event(),
+            active_fn=lambda: True,
+        )
+        assert mic.barge_in_min_frames >= 13  # ~400ms+ (14 * 30ms = 420ms)
+        false_hits = 0
+        for step in range(10000):
+            # Initial 300ms burst + loud speaker bleed (rms 650 vs speaker 6000)
+            age_ms = (step % 100) * 30.0
+            if mic._is_speech_frame(
+                None,
+                b"\x00\x00" * mic.frame_samples,
+                rms=650.0,
+                speaking_out=True,
+                playback_age_ms=age_ms,
+                speaker_rms_i16=6000.0,
+                barge_run=0,
+            ):
+                false_hits += 1
+        assert false_hits == 0, f"Echo triggered {false_hits} false speech frames during 5m playback"
+        # Loud sustained human voice (>= 300ms / continuous) passes after echo guard
+        assert mic._is_speech_frame(
+            None,
+            b"\x00\x00" * mic.frame_samples,
+            rms=2500.0,
+            speaking_out=True,
+            playback_age_ms=500.0,
+            speaker_rms_i16=4000.0,
+            barge_run=4,
+        ) is True
+
+        # Retry within 1s gap on Edge Asad ONLY -> never switches voice when offline
+        tts = BilingualTTS(cfg, project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
+        tts.tts_retry_delay_seconds = 0.02
+        tts._initialized = True
+        calls = {"n": 0}
+
+        def _flaky_edge(_txt: str, voice: str, **_kw):
+            calls["n"] += 1
+            assert voice == "ur-PK-AsadNeural"
+            if calls["n"] == 1:
+                raise RuntimeError("transient hiccup")
+            return np.zeros(24000, dtype=np.float32), 24000  # 1000ms buffer
+
+        tts._fetch_edge_pcm = _flaky_edge  # type: ignore[method-assign]
+        res_retry = tts.synthesize_chunk("Gold abhi support par hai.", retry_limit=2)
+        assert res_retry is not None and res_retry["status"] == "RETRY_SPOKEN" and res_retry["buffer_ms"] >= 1000.0
+        assert res_retry["engine"] == "edge:ur-PK-AsadNeural"
+
+        # Persistent Edge failure keeps chunk in queue cleanly & returns None (never another voice)
+        fail_voices: list[str] = []
+
+        def _offline_edge(_txt: str, voice: str, **_kw):
+            fail_voices.append(voice)
+            raise TimeoutError("network down")
+
+        tts._fetch_edge_pcm = _offline_edge  # type: ignore[method-assign]
+        res_fb = tts.synthesize_chunk("Market resistance par ja rahi hai.", retry_limit=2)
+        assert res_fb is None
+        assert fail_voices == ["ur-PK-AsadNeural"] * 3
+        assert "Market resistance par ja rahi hai." in tts.pop_deferred_chunks()
+
+        # Pre-fetch queue delivers all chunks of a multi-chunk answer with zero MISSED
+        state = AgentState(cfg)
+        state.set_mic(True)
+        eng = LiveVoiceEngine(cfg, state, project_root=Path(tmp), enable_audio_io=False)
+        played_chunks: list[str] = []
+        try:
+            eng.tts._initialized = True
+            eng.tts._fetch_edge_pcm = lambda *_a, **_kw: (np.zeros(24000, dtype=np.float32), 24000)  # type: ignore[method-assign]
+            eng.tts._play_pcm = lambda s, sr, **_kw: played_chunks.append(f"{len(s)}@{sr}") or True  # type: ignore[method-assign]
+            eng.say(long_text)
+            deadline = time.monotonic() + 3.0
+            while len(eng.voice_log) < len(chunks) and time.monotonic() < deadline:
+                time.sleep(0.03)
+            assert len(played_chunks) == len(chunks)
+            assert all(entry["status"] in ("SPOKEN", "RETRY_SPOKEN") for entry in eng.voice_log)
+            assert not any(entry["status"] == "MISSED" for entry in eng.voice_log)
+            assert Path(vo["voice_log_file"]).exists()
+        finally:
+            eng.stop()
+
+
+def test_kill_shutdown_stops_audio_first_clears_queues_daemon_threads_and_tree_kills() -> None:
+    import json
+    import subprocess
+    import threading
+    import types
+    import numpy as np
+    from live_voice import register_audio_subprocess, terminate_audio_subprocesses
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "cfg.yaml"
+        v_log = Path(tmp) / "voice_log.jsonl"
+        cfg_path.write_text(
+            f"voice:\n  enabled: true\nvoice_optimization:\n  voice_log_file: {json.dumps(str(v_log))}\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        sf = cfg["safety"]
+        assert sf["shutdown_timeout_seconds"] == 1
+        assert sf["kill_audio_first"] is True
+        assert sf["audio_threads_daemon"] is True
+        assert sf["clear_tts_queue_on_stop"] is True
+        assert sf["kill_child_audio_processes"] is True
+
+        # Verify audio threads are all strictly daemon=True
+        a = agent.Agent(config_path=cfg_path, cache_path=Path(tmp) / "candles.jsonl")
+        a.state.set_mic(True)
+        live = a.voice.live_engine
+        assert all(
+            t.daemon is True
+            for t in threading.enumerate()
+            if t.name.startswith(("qamar-tts", "qamar-call", "qamar-narrator", "qamar-synth"))
+        )
+
+        # Simulate active playing OutputStream + queued chunks + child subprocess
+        aborted = {"count": 0}
+        playing_started = threading.Event()
+        playing_release = threading.Event()
+
+        class _BlockingStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def write(self, _blk):
+                playing_started.set()
+                playing_release.wait(timeout=3.0)
+
+            def abort(self, **_kw):
+                aborted["count"] += 1
+                playing_release.set()
+
+            def stop(self, **_kw):
+                playing_release.set()
+
+            def close(self, **_kw):
+                playing_release.set()
+
+        fake_sd = types.ModuleType("sounddevice")
+        fake_sd.OutputStream = lambda **_kw: _BlockingStream()  # type: ignore[attr-defined]
+
+        # Spawn dummy child subprocess & register for tree-kill verification
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+        register_audio_subprocess(proc)
+
+        live.tts._initialized = True
+        live.tts._fetch_edge_pcm = lambda *_a, **_kw: (np.zeros(48000, dtype=np.float32), 24000)  # type: ignore[method-assign]
+
+        try:
+            with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                for idx in range(5):
+                    a.voice.say(f"Sentence number {idx + 1} abhi market support par chal rahi hai.")
+                assert playing_started.wait(timeout=4.0), "Fake stream failed to start"
+
+                t0 = time.perf_counter()
+                a.on_kill()
+                kill_s = time.perf_counter() - t0
+                assert kill_s < 1.2, f"Kill shutdown exceeded 1s target: {kill_s:.2f}s"
+                assert aborted["count"] >= 1, "Active OutputStream.abort() must be called on kill"
+                assert a.state.stop_requested is True
+                assert live._speak_queue.empty() and live._pcm_queue.empty()
+                assert proc.poll() is not None, "Registered child audio process must be terminated on kill"
+
+                # Calling voice.say after kill must NOT enqueue anything
+                a.voice.say("Should never be spoken after kill")
+                assert live._speak_queue.empty()
+
+                # Verify audit log message exists
+                log_lines = v_log.read_text(encoding="utf-8")
+                assert "voice stopped, queue cleared, audio processes terminated" in log_lines
+
+                # Restart cleanly gives a single fresh LiveVoiceEngine without stale queued text
+                old_live = a.voice.live_engine
+                a.voice.restart()
+                assert a.voice.live_engine is not old_live
+                assert a.voice.live_engine._stop_all.is_set() is False
+        finally:
+            a.shutdown()
+            terminate_audio_subprocesses(timeout_s=0.3)
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_pronunciation_numbers_dictionary_and_word_routing() -> None:
+    import numpy as np  # type: ignore
+    from live_voice import _ROMAN_TO_URDU_MAP, _ROMAN_URDU_MARKERS
+    from tts_pronunciation import PronunciationManager, number_to_urdu_words, trim_and_concat_pcm
+
+    assert number_to_urdu_words("4000", mode="roman") == "chaar hazaar"
+    assert number_to_urdu_words("4000", mode="urdu") == "چار ہزار"
+    assert number_to_urdu_words("3639", mode="roman") == "teen hazaar chhe sau untalis"
+    assert number_to_urdu_words("3639.50", mode="roman") == "teen hazaar chhe sau untalis point paanch zero"
+    assert number_to_urdu_words("3,639.04", mode="roman") == "teen hazaar chhe sau untalis point zero chaar"
+    assert number_to_urdu_words("100", mode="urdu") == "سو"
+    assert number_to_urdu_words("1000", mode="urdu") == "ہزار"
+    assert number_to_urdu_words("100000", mode="urdu") == "لاکھ"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dpath = Path(tmp) / "dict.json"
+        dpath.write_text('{"Gold": {"say_as": "Gold"}, "4000": {"say_as": "chaar hazaar"}}', encoding="utf-8")
+        mgr = PronunciationManager(dpath)
+        spans = mgr.route_word_spans(
+            "Gold abhi 3639 par hai, support se upar ja raha hai, TP 3617 aur SL 3642 hai.",
+            roman_map=_ROMAN_TO_URDU_MAP,
+            roman_markers=_ROMAN_URDU_MARKERS,
+        )
+        assert len(spans) == 1, f"Single voice must emit exactly 1 unified span, got {len(spans)}"
+        unified = spans[0][1]
+        assert "Gold" in unified and "support" in unified
+        assert "take profit" in unified and "stop loss" in unified
+        assert "تین ہزار چھ سو انتالیس" in unified
+        assert "تین ہزار چھ سو سترہ" in unified
+        assert "تین ہزار چھ سو بیالیس" in unified
+        assert not re.search(r"[\u0900-\u097F]", unified)
+
+        # Hot-reload dictionary override check + 4000 -> چار ہزار
+        mgr.add_entry("XAU", say_as="Gold")
+        prepared2 = mgr.prepare_single_voice_text(
+            "Market 4000 pe phir rahi hai, XAU strong hai.",
+            roman_map=_ROMAN_TO_URDU_MAP,
+        )
+        assert "Gold" in prepared2 and "چار ہزار" in prepared2 and "پھر" in prepared2
+
+    # Silence trimming + crossfade seam concatenation
+    sig = np.concatenate([np.zeros(4800, dtype=np.float32), np.full(2400, 0.25, dtype=np.float32), np.zeros(4800, dtype=np.float32)])
+    joined, out_sr = trim_and_concat_pcm([(sig, 24000), (sig * -1.0, 24000)], target_sr=24000)
+    assert out_sr == 24000 and len(joined) < len(sig) * 2
+
+
+def test_single_asad_voice_zero_devanagari_and_zero_legacy_refs() -> None:
+    import numpy as np  # type: ignore
+    from live_voice import BilingualTTS
+    from user_settings import get_user_voice
+
+    # 1) Strict static audit: ZERO references to old voices in live_voice.py, voice.py, config.yaml
+    forbidden_pat = re.compile(r"Uzma|Swara|Madhur|Aria|Kokoro", re.I)
+    for fname in ("live_voice.py", "voice.py", "config.yaml"):
+        content = (PROJECT_ROOT / fname).read_text(encoding="utf-8")
+        assert not forbidden_pat.search(content), f"Forbidden legacy voice reference found in {fname}"
+
+    cfg = _base_config()
+    config_yaml_before = (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        settings_path = Path(tmp) / "user_settings.json"
+        tts = BilingualTTS(cfg, project_root=PROJECT_ROOT, user_settings_path=settings_path)
+        assert tts.active_voice == "ur-PK-AsadNeural"
+        assert get_user_voice(cfg, settings_path=settings_path) == "ur-PK-AsadNeural"
+
+        seen_calls: list[tuple[str, str]] = []
+        tts._initialized = True
+        tts._fetch_edge_pcm = lambda txt, voice, **_kw: (seen_calls.append((txt, voice)) or np.zeros(2400, dtype=np.float32), 24000)  # type: ignore[method-assign]
+        res = tts.synthesize_chunk("Market chaar hazaar pe phir rahi hai.")
+        assert res is not None and seen_calls
+        edge_txt, edge_voice = seen_calls[-1]
+        assert edge_voice == "ur-PK-AsadNeural"
+        assert "چار ہزار" in edge_txt
+        assert not re.search(r"[\u0900-\u097F]", edge_txt)
+    assert (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8") == config_yaml_before
+
+
+def test_typed_chat_and_spoken_mic_sync_without_confusion() -> None:
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["narration_enabled"] = False
+    cfg["voice"]["call_enabled"] = False
+    state = AgentState(cfg)
+    events: list[dict[str, object]] = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        settings_path = Path(tmp) / "user_settings.json"
+        eng = LiveVoiceEngine(
+            cfg,
+            state,
+            enable_audio_io=False,
+            user_settings_path=settings_path,
+            on_chat_message=lambda item: events.append(dict(item)),
+        )
+        try:
+            def _fake_stream(*, user_text=None, **_kw):
+                yield f"Jawab for: {user_text}"
+
+            eng.llm.stream_reply = _fake_stream  # type: ignore[method-assign]
+
+            # 1) Typed message works EVEN when Voice (Live Call) is OFF
+            state.set_voice(False)
+            assert eng.handle_user_transcript("Gold ka price kya hai?", source="chat") is True
+            assert eng._speak_queue.empty(), "Typed reply must not speak aloud when Voice toggle is OFF"
+
+            # 2) Spoken question when Voice + Mic toggles are ON both syncs to Chat and queues audio
+            state.set_voice(True)
+            state.set_mic(True)
+            assert eng.handle_user_transcript("Time kya hai?", source="voice") is True
+            hist = eng.get_chat_history()
+            assert [m["role"] for m in hist] == ["user", "agent", "user", "agent"]
+            assert hist[0]["text"] == "Gold ka price kya hai?" and hist[0]["source"] == "chat"
+            assert "Gold ka price kya hai?" in hist[1]["text"]
+            assert hist[2]["text"] == "Time kya hai?" and hist[2]["source"] == "voice"
+            assert "Time kya hai?" in hist[3]["text"]
+            assert len(events) >= 4
+        finally:
+            eng.stop()
+
+
+def test_mic_off_silence_auto_commentary_and_chat_only_mode() -> None:
+    """Acceptance Tests 1 & 3: Mic OFF default silences ALL speech/commentary while allowing silent Chat."""
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    assert state.mic_on is False
+    state.set_running(True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = LiveVoiceEngine(cfg, state, enable_audio_io=False, user_settings_path=Path(tmp) / "us.json")
+        try:
+            played: list[str] = []
+            eng.tts._play_pcm = lambda *_a, **_kw: played.append("AUDIO") or True  # type: ignore[method-assign]
+            eng.tts._speak_english = lambda txt, **_kw: played.append(txt) or True  # type: ignore[method-assign]
+            eng.llm.stream_reply = lambda *, user_text=None, **_kw: iter([f"Silent reply: {user_text}"])  # type: ignore[method-assign]
+
+            assert eng.can_speak_audio() is False
+            # Proactive say, candle event, narration prompt, and typed Chat MUST NOT produce speech when Mic OFF
+            eng.say("Market update test.")
+            eng.notify_event("candle_closed", "Candle closed.")
+            eng._speak_streaming_prompt(prompt_kind="narration")
+            eng.handle_user_transcript("Gold ka price kya hai?", source="chat")
+
+            time.sleep(0.08)
+            assert eng._speak_queue.empty() and eng._pcm_queue.empty()
+            assert played == [], f"No audio allowed when Mic is OFF, got {played}"
+            hist = eng.get_chat_history()
+            assert any("Silent reply: Gold ka price kya hai?" in m["text"] for m in hist)
+        finally:
+            eng.stop()
+
+
+def test_mic_muse_toggle_starts_and_stop_all_speech_cuts_immediately() -> None:
+    """Acceptance Test 2: Clicking Mic ON enables speech; clicking Mic OFF runs stop_all_speech() immediately."""
+    import threading
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["narration_enabled"] = False
+    state = AgentState(cfg)
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = LiveVoiceEngine(cfg, state, project_root=Path(tmp), enable_audio_io=False, user_settings_path=Path(tmp) / "us.json")
+        aborted = {"n": 0}
+        started = threading.Event()
+        release = threading.Event()
+
+        class _Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def write(self, _b):
+                started.set()
+                release.wait(timeout=2.0)
+
+            def abort(self, **_kw):
+                aborted["n"] += 1
+                release.set()
+
+            def stop(self, **_kw):
+                release.set()
+
+            def close(self, **_kw):
+                release.set()
+
+        fake_sd = types.ModuleType("sounddevice")
+        fake_sd.OutputStream = lambda **_kw: _Stream()  # type: ignore[attr-defined]
+        eng.tts._initialized = True
+        eng.tts._fetch_edge_pcm = lambda *_a, **_kw: (np.zeros(48000, dtype=np.float32), 24000)  # type: ignore[method-assign]
+
+        try:
+            with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                assert eng.set_mic_enabled(True) is True
+                assert eng.can_speak_audio() is True
+                eng.say("Market support ke paas hai aur bullish momentum chal raha hai.")
+                assert started.wait(timeout=3.0)
+
+                t0 = time.perf_counter()
+                assert eng.set_mic_enabled(False) is False
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 0.8
+                assert aborted["n"] >= 1
+                assert eng.can_speak_audio() is False
+                assert eng._speak_queue.empty() and eng._pcm_queue.empty()
+        finally:
+            release.set()
+            eng.stop()
+
+
+def test_single_speech_lock_and_state_machine_chat_vs_commentary() -> None:
+    """Strict state machine: IDLE/SPEAKING_CHAT/SPEAKING_COMMENTARY, 60s wait, immediate chat abort, single stream."""
+    import threading
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["narration_enabled"] = False
+    state = AgentState(cfg)
+    state.set_mic(True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = LiveVoiceEngine(cfg, state, project_root=Path(tmp), enable_audio_io=False, user_settings_path=Path(tmp) / "us.json")
+        concurrency = {"active": 0, "max": 0}
+        played_texts: list[str] = []
+        comm_started = threading.Event()
+        comm_release = threading.Event()
+        lock = threading.Lock()
+
+        class _GateStream:
+            def __init__(self) -> None:
+                self.closed = threading.Event()
+
+            def __enter__(self):
+                with lock:
+                    concurrency["active"] += 1
+                    concurrency["max"] = max(concurrency["max"], concurrency["active"])
+                return self
+
+            def __exit__(self, *_a):
+                with lock:
+                    concurrency["active"] -= 1
+
+            def write(self, _blk):
+                if eng.speech_state == "SPEAKING_COMMENTARY":
+                    comm_started.set()
+                    comm_release.wait(timeout=1.5)
+                else:
+                    self.closed.wait(timeout=0.05)
+
+            def abort(self, **_kw):
+                self.closed.set()
+                comm_release.set()
+
+            def stop(self, **_kw):
+                self.closed.set()
+                comm_release.set()
+
+            def close(self, **_kw):
+                self.closed.set()
+                comm_release.set()
+
+        fake_sd = types.ModuleType("sounddevice")
+        fake_sd.OutputStream = lambda **_kw: _GateStream()  # type: ignore[attr-defined]
+        eng.tts._initialized = True
+        eng.tts._fetch_edge_pcm = lambda txt, _v, **_kw: played_texts.append(txt) or (np.full(12000, 0.1, dtype=np.float32), 24000)  # type: ignore[method-assign]
+
+        try:
+            # 1) Direct transition rules
+            assert eng.speech_state == "IDLE"
+            assert eng.transition_speech_state("SPEAKING_CHAT") is True
+            assert eng.transition_speech_state("SPEAKING_COMMENTARY") is False, "Never jump directly CHAT -> COMMENTARY"
+            assert eng.transition_speech_state("IDLE") is True
+            assert eng.transition_speech_state("SPEAKING_COMMENTARY") is False, "Must wait 60s quiet after chat before commentary"
+
+            # Simulate >= 60s quiet elapsed -> commentary permitted cleanly
+            with eng._state_lock:
+                eng._last_chat_activity_mono = time.monotonic() - 65.0
+
+            with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                eng.say("Gold support teen hazaar chhe sau untalis par hai.", kind="commentary")
+                assert comm_started.wait(timeout=3.0), "Commentary did not enter playback"
+                assert eng.speech_state == "SPEAKING_COMMENTARY"
+
+                # 2) User chat arrives mid-commentary -> commentary MUST abort immediately & chat speaks next
+                eng.llm.stream_reply = lambda **_kw: iter(["Gold abhi chaar hazaar pe hai."])  # type: ignore[method-assign]
+                assert eng.handle_user_transcript("Gold rate?", source="chat") is True
+                deadline = time.monotonic() + 3.0
+                while not any("چار ہزار" in t for t in played_texts) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert any("چار ہزار" in t for t in played_texts)
+                assert concurrency["max"] == 1
+                assert eng.can_start_commentary() is False, "Commentary must stay blocked right after chat"
+        finally:
+            eng.stop()
+
+
+def test_10_bilingual_sentences_single_asad_voice() -> None:
+    """Acceptance: 10 bilingual sentences speak exclusively via ur-PK-AsadNeural with zero other voices."""
+    import numpy as np
+    from live_voice import BilingualTTS
+
+    cfg = _base_config()
+    sentences = [
+        "Market chaar hazaar pe phir rahi hai.",
+        "Gold abhi 3639.50 par chal raha hai.",
+        "Support level 3632.00 bilkul qareeb hai.",
+        "Resistance 3648.00 par strong seller zone hai.",
+        "TP hit hua aur profit lock ho gaya.",
+        "SL strict rakhein taake loss limit mein rahe.",
+        "XAU/USD spread abhi 0.25 points hai.",
+        "Buy trade is holding cleanly above support.",
+        "Wait for candle close before entering sell.",
+        "Aaj 10 percent move unexpected thi lekin sab safe hai.",
+    ]
+    seen_voices: list[str] = []
+    seen_texts: list[str] = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tts = BilingualTTS(cfg, project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
+        tts._initialized = True
+        tts._fetch_edge_pcm = lambda txt, voice, **_kw: (seen_voices.append(voice), seen_texts.append(txt), (np.zeros(2400, dtype=np.float32), 24000))[-1]  # type: ignore[method-assign]
+
+        for sent in sentences:
+            chunk = tts.synthesize_chunk(sent)
+            assert chunk is not None
+            assert chunk["voice"] == "ur-PK-AsadNeural"
+            assert chunk["engine"] == "edge:ur-PK-AsadNeural"
+
+        assert len(seen_voices) == 10
+        assert set(seen_voices) == {"ur-PK-AsadNeural"}
+        assert "چار ہزار" in seen_texts[0]
+        assert "تین ہزار چھ سو انتالیس پوائنٹ پانچ زیرو" in seen_texts[1]
+        assert "take profit" in seen_texts[4]
+        assert "stop loss" in seen_texts[5]
+        assert "gold dollar" in seen_texts[6]
+        assert "percent" in seen_texts[9]
+        assert all(not re.search(r"[\u0900-\u097F]", t) for t in seen_texts)
+
+
+def test_stt_small_noise_filter_low_conf_confirm_and_1s_pause_vad() -> None:
+    """Acceptance: STT small+base fallback, beam=5/best_of=5/temp=0, noise suppression, confirm Q, 1.0s pause VAD."""
+    import threading
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine, LocalSTT, LocalVADMic, preprocess_mic_audio
+
+    cfg = _base_config()
+    stt = LocalSTT(cfg)
+    assert stt.model_name == "small"
+    assert stt.fallback_model_name == "base"
+    assert stt.beam_size == 5 and stt.best_of == 5 and stt.temperature == 0.0
+    assert stt.confirm_threshold == 0.45
+    for kw in ("Exness", "gold", "support", "resistance", "take profit", "stop loss", "chaar hazaar"):
+        assert kw in stt.initial_prompt
+
+    # 1) Noise filter suppresses DC + stationary hum while preserving signal energy
+    t = np.linspace(0, 1.0, 16000, dtype=np.float32)
+    noisy = 0.05 + 0.02 * np.sin(2 * np.pi * 50 * t) + 0.25 * np.sin(2 * np.pi * 600 * t)
+    cleaned = preprocess_mic_audio(noisy, 16000)
+    assert abs(float(np.mean(cleaned))) < 0.005
+
+    # 2) Small load fails -> graceful fallback to base + low-confidence triggers confirm prompt
+    call_kwargs: list[dict[str, Any]] = []
+
+    class _FakeSeg:
+        def __init__(self, text: str, avg_logprob: float, no_speech_prob: float = 0.05) -> None:
+            self.text = text
+            self.avg_logprob = avg_logprob
+            self.no_speech_prob = no_speech_prob
+
+    class _FakeWhisperModel:
+        def __init__(self, name: str, **_kw):
+            if name == "small":
+                raise RuntimeError("small model download unavailable")
+            self.name = name
+
+        def transcribe(self, _audio, **kw):
+            call_kwargs.append({"model": self.name, **kw})
+            return ([_FakeSeg("gold char hazar", avg_logprob=-1.6, no_speech_prob=0.10)], None)
+
+    fake_fw = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+    with patch.dict(sys.modules, {"faster_whisper": fake_fw}):
+        text, conf = stt.transcribe_with_confidence(noisy)
+    assert text == "gold char hazar"
+    assert conf < stt.confirm_threshold
+    assert call_kwargs[-1]["model"] == "base"
+    assert call_kwargs[-1]["beam_size"] == 5 and call_kwargs[-1]["best_of"] == 5 and call_kwargs[-1]["temperature"] == 0.0
+
+    # 3) Engine asks confirmation instead of guessing when confidence < threshold; confirming runs original query
+    cfg_eng = _base_config()
+    cfg_eng["voice"]["narration_enabled"] = False
+    state = AgentState(cfg_eng)
+    eng = LiveVoiceEngine(cfg_eng, state, enable_audio_io=False)
+    try:
+        llm_seen: list[str] = []
+        eng.llm.stream_reply = lambda *, user_text=None, **_kw: llm_seen.append(str(user_text)) or iter([f"Done {user_text}"])  # type: ignore[method-assign]
+        eng.handle_user_transcript(text, source="voice", confidence=conf)
+        hist = eng.get_chat_history()
+        assert len(hist) == 2
+        assert "Aap ne ye kaha tha ke 'gold char hazar'?" in hist[1]["text"]
+        assert llm_seen == [], "Must NOT guess or call Nemotron before user confirms"
+
+        # User confirms "Haan" -> executes confirmed query cleanly
+        eng.handle_user_transcript("Haan", source="voice", confidence=0.92)
+        assert llm_seen == ["gold char hazaar"] or llm_seen == ["gold char hazar"]
+    finally:
+        eng.stop()
+
+    # 4) VAD with >= 800ms silence_end_ms (1200ms = 40 frames) survives 1.0s (33 frames) breath pause
+    emitted: list[Any] = []
+    vad_mic = LocalVADMic(
+        cfg,
+        on_utterance=lambda pcm: emitted.append(pcm),
+        on_barge_in=lambda: None,
+        speaker_active=threading.Event(),
+        active_fn=lambda: True,
+    )
+    assert vad_mic.silence_end_ms >= 800 and vad_mic.silence_end_frames >= 35
+    box: dict[str, Any] = {
+        "preroll": __import__("collections").deque(maxlen=10),
+        "voiced_frames": [],
+        "in_speech": False,
+        "silence_run": 0,
+        "barge_run": 0,
+    }
+    speech_frame = np.full(vad_mic.frame_samples, 3000, dtype=np.int16)
+    silent_frame = np.zeros(vad_mic.frame_samples, dtype=np.int16)
+    for _ in range(10):
+        vad_mic._process_vad_frame(None, speech_frame, box)
+    assert box["in_speech"] is True
+    for _ in range(33):  # 33 * 30ms = 990ms ~ 1.0s breath pause
+        vad_mic._process_vad_frame(None, silent_frame, box)
+    assert box["in_speech"] is True and len(emitted) == 0, "1.0s breath pause must NOT cut sentence prematurely"
+    for _ in range(10):
+        vad_mic._process_vad_frame(None, speech_frame, box)
+    for _ in range(vad_mic.silence_end_frames):
+        vad_mic._process_vad_frame(None, silent_frame, box)
+    assert len(emitted) == 1, "Complete utterance must emit ONCE after >= 1.2s end silence"
+
+
+def test_commentary_dedup_brief_one_sentence_and_mic_off_gate() -> None:
+    """Acceptance: Commentary muted when Mic OFF, deduped on unchanged state, and kept to 1 short sentence."""
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    eng = LiveVoiceEngine(cfg, state, enable_audio_io=False)
+    try:
+        # Mic OFF -> zero commentary even if say(..., kind="commentary") called
+        assert state.mic_on is False
+        eng.say("Gold abhi support par hai.", kind="commentary")
+        assert eng._speak_queue.empty() and eng.speech_state == "IDLE"
+
+        # Mic ON -> commentary dedup skips identical sentence & keeps 1 sentence only
+        state.set_mic(True)
+        with eng._state_lock:
+            eng._last_chat_activity_mono = time.monotonic() - 120.0
+        queued_msgs: list[str] = []
+        orig_put = eng._speak_queue.put
+        eng._speak_queue.put = lambda x: (queued_msgs.append(str(x)), orig_put(x))  # type: ignore[method-assign]
+        eng.say("Gold support pe hai. Dusra jumla extra.", kind="commentary")
+        hist = eng.get_chat_history()
+        assert len(hist) == 1 and "Dusra jumla" not in hist[0]["text"]
+        assert len(queued_msgs) == 1 and "Dusra jumla" not in queued_msgs[0]
+
+        # Same sentence repeated shortly after is deduped cleanly
+        before_q = len(queued_msgs)
+        eng.say("Gold support pe hai.", kind="commentary")
+        assert len(queued_msgs) == before_q
+    finally:
+        eng.stop()
+
+
+def test_chat_and_voice_unified_single_conversation() -> None:
+    """Acceptance Test 5: Typing when Mic ON calls LLM ONCE and updates BOTH shared Chat & TTS identically."""
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["narration_enabled"] = False
+    state = AgentState(cfg)
+    state.set_mic(True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = LiveVoiceEngine(cfg, state, project_root=Path(tmp), enable_audio_io=False, user_settings_path=Path(tmp) / "us.json")
+        try:
+            llm_calls = {"n": 0}
+
+            def _single_reply(*, user_text=None, **_kw):
+                llm_calls["n"] += 1
+                yield f"Gold abhi 3640 par hai ({llm_calls['n']})."
+
+            eng.llm.stream_reply = _single_reply  # type: ignore[method-assign]
+            spoken_chunks: list[str] = []
+            eng.tts.synthesize_chunk = lambda txt, **_kw: spoken_chunks.append(txt) or {"samples": __import__("numpy").zeros(1200, dtype=__import__("numpy").float32), "sr": 24000, "status": "SPOKEN", "engine": "edge"}  # type: ignore[method-assign]
+            eng.tts._play_pcm = lambda *_a, **_kw: True  # type: ignore[method-assign]
+
+            assert eng.handle_user_transcript("gold ka price?", source="chat") is True
+            deadline = time.monotonic() + 2.0
+            while not spoken_chunks and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            assert llm_calls["n"] == 1, "Chat + Voice must execute a SINGLE shared LLM reply"
+            hist = eng.get_chat_history()
+            assert len(hist) == 2 and "3640" in hist[1]["text"]
+            assert any("3640" in ch for ch in spoken_chunks)
+        finally:
+            eng.stop()
+
+
+def main() -> int:
+    tests = [obj for name, obj in sorted(globals().items()) if name.startswith("test_") and callable(obj)]
+    passed = 0
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+            passed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"[FAIL] {fn.__name__}: {exc}")
+    print(f"{passed} passed, {failed} failed.")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

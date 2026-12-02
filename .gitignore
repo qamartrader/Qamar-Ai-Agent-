@@ -1,0 +1,35 @@
+# Private keys & live browser session (NEVER commit!)
+ai_key.txt
+qamar-browser/
+user_settings.json
+*.key
+
+# Virtual environment & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.panel-ui-cache/
+.pytest_cache/
+
+# Legacy/downloaded ML weights (Whisper caches in ~/.cache/huggingface)
+models/
+
+# Runtime logs, locks, candles, and screenshots
+launch_log.txt
+setup_done.txt
+agent.lock
+*.lock
+*.log
+*.jsonl
+*.tmp
+error_*.png
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

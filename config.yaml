@@ -1,0 +1,170 @@
+# Trading Agent - Config
+# Har setting yahan se badli ja sakti hai.
+
+terminal:
+  url: "https://my.exness.market/webtrading/"
+  symbol: "XAU/USD"        # Sirf Gold
+  # Qamar browser ka profile folder (project folder ke andar).
+  # NOTE: login ke baad is folder ko kisi se share/copy
+  # mat karo - is mein tumhara live Exness session hota hai.
+  browser_profile_dir: "qamar-browser"
+
+agent_name: "Qamar AI agent FX"
+
+trading:
+  # Same Level Rule strategy ab active hai - random test trades hata diye gaye hain.
+  random_test_mode: false
+  auto_start: true             # automatically start trading loop on launch (zero manual clicks)
+  trade_cooldown_seconds: 10   # short cooldown between consecutive trades
+  poll_seconds: 2              # open trade ki check ka waqfa
+  max_spread: 0.60             # skip entry if broker bid/ask spread exceeds 0.60 Gold units
+
+  # TP / SL ki fallback doori - price units mein (Gold).
+  tp_distance: 5.0
+  sl_distance: 3.0
+  tpsl_fidelity: "strict"      # strict (kabhi off na karein): diya gaya TP/SL cut/change/early-close NAHI hoga
+
+  # Trailing rule: TP target ke 50% par trailing ON hokar 30% profit lock karta hai.
+  breakeven_trigger_pct: 0.25
+  breakeven_offset: 0.25
+  trailing_trigger_pct: 0.50   # plan: 50-60%
+  trailing_lock_pct: 0.30
+
+strategy:
+  name: "liquidity_trap"       # "liquidity_trap" (V/A/W/M + Dual-Zone Sweep) or "same_level_rule"
+  candle_seconds: 60           # 1-minute live candles from terminal price
+  macro_minutes: 5             # macro zone timeframe (5m warm-up, scales to 15m automatically)
+  min_level_candles: 2         # minimum 2 same-colour candles for turning point
+  level_tolerance: 0.50        # zone touch tolerance (Gold price units)
+  breakout_buffer: 0.15        # sweep/breakout confirmation buffer
+  crowd_sl_buffer: 2.00        # used when strategy.name is same_level_rule
+  sl_wick_buffer: 0.30         # SL offset beyond sweep/reaction extreme wick
+  min_sl_distance: 1.00        # minimum SL distance
+  max_sl_distance: 5.00        # max $4-$5 risk ceiling on 0.01 lot
+  rr_ratio: 5.0                # 1:5 asymmetric Risk:Reward TP
+  swift_exit_candles: 3        # swift profit exit after 2-3 momentum candles (0 = off)
+  min_tp_distance: 0.50        # minimum distance from entry to TP
+  vwam_patterns: true          # V/A single-sweep & W/M double-sweep stop-hunt patterns
+  double_trap_trendlines: true # Anchor 1 -> Anchor 2 wick-to-wick 3rd-test Double Trap
+  fake_retest_traps: true      # 4-phase Fake Retest (90% Trap) & Point 3 projection traps
+  break_retest_continuations: true # 3-candle Break -> Retest -> Continuation on 15M/half-wick zones
+  unenticed_reversals: true    # fail & reverse on un-enticed consecutive same-color breaks
+  max_spatial_gap: 0.35        # reject deceptive touch if unclosed wick gap > 0.35
+  forbid_late_candle_seconds: 5 # only block final 5s candle rollover (55s-59s)
+  mtf_scan: true               # scan 1M, 5M, 15M, 30M, 1H and trade whichever fires first
+  mtf_timeframes: [60, 30, 15, 5, 1] # priority scan order: 1H -> 30M -> 15M -> 5M -> 1M
+  intrabar_entry: true         # evaluate live candle formings every poll instead of waiting 60s
+  allow_naive_bounce: false    # false = obey stop-hunt rule (no retail S/R bounce fades)
+  min_swing_size: 1.00         # minimum H-L range for V/A/W/M structural patterns
+  level_tp_offset: 2.00        # shave $2-$3 before opposing level so spread/wicks fill TP cleanly
+  stagnation_exit_candles: 4   # Immediate Profitability Rule: close if stuck <= 0 after 4m (0 = off)
+
+risk:
+  level: "Normal"              # Normal / Medium / High / Low
+  lots:
+    Normal: 0.01
+    Medium: 0.02
+    High: 0.03                 # Normal ka 3 guna
+    Low: 0.01                  # TBD - Low ka lot abhi tay nahi;
+                               # panel par "TBD" likha hai.
+
+  # Loss ke baad ka rule - USER BATAYEGA. Abhi khaali hai.
+  post_loss_action: "none"     # koi martingale NAHI
+  balance_point: null          # null = abhi tay nahi
+
+  # Daily loss limit: user ne mana kiya hai - yahan NAHI hai.
+
+news_filter:
+  enabled: true
+  minutes_before: 15
+  minutes_after: 30
+  currencies: ["USD"]
+  impact: "High"
+  calendar_url: "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
+  refresh_minutes: 60
+  fail_closed: false
+
+voice:
+  enabled: true
+  models_dir: "models/voice"
+  speed: 1.05                  # normal natural speaking speed (0.7 - 1.5)
+  narration_enabled: true      # proactive live market commentary during active call (requires mic ON)
+  narration_interval_seconds: 60 # slow market commentary every 60s (+ 60s pause after chat)
+  commentary_silence_seconds: 60 # chat ke baad 60s khamoshi ke baad hi commentary
+  call_enabled: true           # always-listening mic + VAD + barge-in call loop
+  mic_default: "off"           # shuru mein mic band (agent khud se kabhi awaz shuru na kare)
+  mic_enabled: false           # Mic ON/OFF default OFF (panel/chat mic icon se call shuru)
+  auto_commentary: false       # mic OFF ho to auto commentary band
+  single_speech_lock: true     # ek waqt mein sirf ek hi awaz / TTS chalega
+  stop_old_on_switch: true     # chat shuru hone / switch par purani awaz foran band
+  chat_and_voice_same_history: true # chat aur voice ek hi conversation history
+  auto_start_call: true        # voice engine ready; hardware mic sirf Mic ON karne par khulega
+  stt_model: "small"           # local CPU Whisper model ("small", falls back to "base" if needed)
+  stt_compute_type: "int8"
+  stt_language: "auto"         # "auto" = Urdu (ur) + English dono sunna
+  stt_beam_size: 5
+  stt_best_of: 5
+  stt_temperature: 0.0
+  stt_confirm_threshold: 0.45  # kam confidence par guess karne ki bajaye user se confirm pooche
+  vad_aggressiveness: 2        # 0..3 WebRTC VAD aggressiveness
+  silence_end_ms: 1200         # >= 800ms khamoshi (1200ms taake 1s saans lene par jumla na kate)
+  max_utterance_seconds: 14.0
+  sample_rate: 16000
+  stop_phrases: ["stop", "band karo", "bas karo", "call band karo"]
+
+tts:
+  engine: "edge"               # Microsoft Edge TTS only (ur-PK-AsadNeural)
+  voice: "ur-PK-AsadNeural"
+  pronunciation_dict: "pronunciation_dict.json"
+  speed: 1.05
+
+voice_optimization:
+  barge_in_min_voice_ms: 400             # barge-in ke liye kam se kam 400ms lagatar awaz
+  barge_in_threshold_while_playing: "high" # playback ke dauran threshold zyada (normal | high | strict)
+  echo_guard_ms: 300                     # playback ke pehle 300ms + speaker energy echo ignore window
+  chunk_max_words: 15                    # ek chunk mein zyada se zyada 15 lafz (natural pauses par split)
+  prefetch_next_chunk: true              # agla chunk pehle se PCM buffer mein tayyar rakho
+  tts_retry: 2                           # Asad Edge fail ho to 2 dafa retry (1s gap), dusri voice kabhi nahi
+  tts_retry_delay_seconds: 1.0
+  never_skip_chunk: true                 # koi chunk silent skip nahi hoga
+  min_audio_buffer_ms: 1000              # playback se pehle kam se kam 1s buffer (poora chunk tayyar)
+  post_chunk_wait_ms: 150                # agla chunk tayyar na ho to smooth 150ms wait
+
+tools:
+  enabled: true
+  default_weather_city: "Karachi"
+  timezone: "Asia/Karachi"
+  max_search_results: 3
+  allow_folder_read: true      # read-only access inside project folder only
+
+advisor:
+  enabled: true
+  auto_advise_open_trade: true
+  advise_interval_seconds: 35  # proactive trade mashwara with reason & user confirmation
+  require_user_confirmation: true
+
+ai:
+  enabled: true
+  provider: "qamar_ai"
+  base_url: "https://integrate.api.nvidia.com/v1/chat/completions"
+  model: "nvidia/nemotron-3.5-super-vl-120b-a12b" # Qamar AI primary engine
+  alt_model: "nvidia/nemotron-3.5-bolt-e4b"       # Qamar AI fast fallback engine
+  enable_thinking: false       # sub-1s low-latency JSON decisions
+  mode: "hybrid"               # "hybrid" = confirm rule setups + autonomous Qamar AI entries
+  allow_autonomous_entries: true
+  min_confidence: 55           # minimum AI confidence (0-100) to approve rule setup
+  autonomous_min_confidence: 68 # confidence required for autonomous Qamar AI entries
+  consult_cooldown_seconds: 15 # allow Qamar AI to re-evaluate fast market changes every 15s
+  min_rr: 2.0                  # minimum Risk:Reward required for AI trades
+  timeout_seconds: 10
+  fail_open: true              # if key missing or offline, keep running rule strategy safely
+  key_file: "ai_key.txt"       # private local key file (never share/commit)
+
+safety:
+  kill_switch_hotkey: "ctrl+shift+x"
+  shutdown_timeout_seconds: 1
+  kill_audio_first: true
+  audio_threads_daemon: true
+  clear_tts_queue_on_stop: true
+  kill_child_audio_processes: true
+  # Agent mein koi demo/live flag NAHI hai.

@@ -1,0 +1,118 @@
+<p align="center">
+  <img src="logo.png" alt="Qamar AI Agent FX Logo" width="140" />
+</p>
+
+<h1 align="center">Qamar AI agent FX</h1>
+
+<p align="center">
+  Local Windows Gold (<code>XAU/USD</code>) Trading Agent for Exness Web Terminal with 3D Liquid Glass Panel, Synced Live Chat, and Natural Pakistani Urdu Voice Call (Asad).
+</p>
+
+> **Demo First, Live Later:**  
+> Always test on a **Demo** Exness account first. Qamar AI agent FX trades whichever Exness account is signed into **Qamar browser** (`qamar-browser/`). Switch to Live only after you have verified everything on Demo.
+
+---
+
+## 1. Requirements
+
+- **OS:** Windows 10 / 11 (64-bit)
+- **Python:** Python 3.11 or 3.12 ([python.org](https://www.python.org/downloads/) — check **"Add python.exe to PATH"** during install)
+- **Browser:** Google Chrome installed on Windows
+- **Microphone & Speakers / Headset:** Required only when turning **Mic (Input)** ON for live voice calls
+- **Internet Connection:** Required for Exness Web Terminal, ForexFactory USD news calendar, Microsoft Edge TTS (`ur-PK-AsadNeural`), and Qamar AI (Nemotron)
+
+---
+
+## 2. One-Click Installation (Fresh PC Setup)
+
+1. **Download / Clone the repo:**
+   ```bat
+   git clone https://github.com/qamartrader/Qamar-Ai-Agent-.git
+   cd Qamar-Ai-Agent-
+   ```
+   *(Or click **Code → Download ZIP**, extract the folder, and open it.)*
+
+2. **Run the installer (`install.bat`):**
+   - Double-click **`install.bat`** (creates `.venv`, installs all packages from `requirements.txt`, downloads Playwright Chromium, and verifies `config.yaml`).
+
+   **OR install manually in Command Prompt / PowerShell:**
+   ```bat
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install --upgrade pip
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   .venv\Scripts\playwright install chromium
+   ```
+
+3. **Create a Desktop Shortcut (Optional):**
+   - Double-click **`make_desktop_icon.bat`** to place a **Trading Agent** icon (using `logo.ico`) on your Desktop.
+
+---
+
+## 3. First-Time Login & AI Key Setup
+
+1. **Log into Exness inside Qamar browser:**
+   - Double-click **`qamar_browser.bat`**.
+   - Log into your Exness account manually and open the **XAU/USD** chart on **Exness Web Terminal**.
+   - Close Qamar browser cleanly — your login session stays saved inside your local `qamar-browser/` folder (gitignored, never pushed to GitHub).
+
+2. **Add your private Qamar AI Key:**
+   - Double-click **`run_agent.bat`** to open the **Qamar AI agent FX** 3D Liquid Glass panel.
+   - Click the **`AI Key`** button in the `CONTROLS` card and paste your private key (saved locally to `ai_key.txt`, also gitignored).
+
+---
+
+## 4. Panel Guide, Live Chat & Asad Voice Call
+
+- **Risk Level (`Applies to next trade`):** Choose `Normal` (`0.01 lot`), `Medium` (`0.02 lot`), `High` (`0.03 lot`), or `Low` (`0.01 lot • TBD`). Updates dynamically on the next trade without touching any open position.
+- **Voice (Live Call) + Mic (Input):**
+  - Speaks in a single clear Pakistani Urdu male voice: **Asad (`ur-PK-AsadNeural`)** via Edge TTS, with automatic number-to-Urdu-words (`3639.50` -> `"teen hazaar chhe sau untalis point paanch zero"`), trading pronunciation (`TP` -> `"take profit"`, `SL` -> `"stop loss"`, `XAU/USD` -> `"gold dollar"`), and [pronunciation_dict.json](pronunciation_dict.json).
+  - **Mic is OFF by default (`mic_default: "off"`)** so the agent stays completely silent until you turn Mic ON using either the circular Mic icon in the header, the `Mic (Input)` toggle, or the **`Call`** button inside Chat.
+  - Offline local **Whisper (`faster-whisper small`, fallback `base`)** listens with noise suppression, `1200ms` pause tolerance (survives mid-sentence breaths), and asks confirmation (`"Aap ne ye kaha tha ke '...'?"`) whenever speech confidence is low instead of guessing.
+- **Header `Chat` Pill:** Opens/closes the synced Live Chat drawer without interrupting voice or trading. Typed questions and spoken voice turns share the same AI conversation, tools (live price, time, news, weather, web search, read-only project inspection), and history. Any user chat message immediately stops background commentary and enforces a `60s` quiet window before commentary resumes.
+- **`News Filter (USD High -15/+30m)` & `Qamar AI Advisor`:** Automatically avoids trading during USD High-impact news windows and monitors open trades (`25%` cost-to-cost breakeven, `50%+` trailing lock) while asking confirmation before any manual adjustment.
+- **`? Guide` Button:** Opens the built-in quick guide dialog directly from the panel.
+
+---
+
+## 5. Stopping Safely (Kill Switch)
+
+Stop trading and cut off all audio streams immediately (`<1s` shutdown) using any of:
+- Red **`KILL SWITCH`** button on the panel
+- Hotkey **`Ctrl+Shift+X`**
+- **`Ctrl+C`** in the terminal window
+
+Stopping does **not** force-close an open trade — your Stop Loss and Take Profit remain protected on Exness.
+
+---
+
+## 6. Verification & Diagnostics
+
+Run the built-in system diagnostic or full logic test suite anytime:
+```bat
+diagnose.bat
+```
+or:
+```bat
+.venv\Scripts\python.exe tests/test_logic.py
+```
+
+---
+
+## 7. Security Rules (Before Sharing or Pushing to GitHub)
+
+- [`.gitignore`](.gitignore) automatically excludes `ai_key.txt`, `qamar-browser/`, `.venv/`, `models/`, runtime logs (`*.jsonl`, `*.log`), and `setup_done.txt`.
+- **Never share or manually upload** `ai_key.txt` or `qamar-browser/` — they contain your private API key and active Exness session cookies.
+
+---
+
+## 8. Troubleshooting
+
+| Issue | Fix |
+|---|---|
+| `Python not found` | Install Python 3.11 or 3.12 with **Add python.exe to PATH**, then re-run `install.bat`. |
+| Missing module errors | Double-click `install.bat` or run `.venv\Scripts\python.exe -m pip install -r requirements.txt`. |
+| `"Google Chrome not found"` | Install Google Chrome for Windows and press **START**. |
+| `"Buy/Sell button not found"` | Run `qamar_browser.bat` and verify Exness is signed in on the **XAU/USD** tab. |
+| `"Qamar browser is already running"` | Close the open Qamar Chrome window first and click **START** again. |
+| No mic / speaker audio | Click the Mic/Call icon to turn Mic **ON** and check Windows default input/output audio devices. |
+| Startup error in console | Check the last 25 lines of `launch_log.txt` or run `diagnose.bat`. |

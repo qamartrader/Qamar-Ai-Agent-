@@ -1,0 +1,13 @@
+playwright>=1.40
+pyyaml>=6.0
+requests>=2.31
+keyboard>=0.13.5
+tzdata>=2023.3
+openai>=1.60.0
+faster-whisper>=1.1.0
+sounddevice>=0.5.0
+webrtcvad-wheels>=2.0.14
+numpy>=2.0.0
+av>=12.0.0
+edge-tts>=7.0.0
+ddgs>=8.0.0

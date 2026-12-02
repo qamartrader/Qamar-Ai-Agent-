@@ -1,0 +1,21 @@
+{
+  "4000": {"say_as": "chaar hazaar", "voice": "ur"},
+  "Market": {"say_as": "Market", "voice": "en"},
+  "market": {"say_as": "market", "voice": "en"},
+  "Qamar": {"say_as": "Qamar", "voice": "en"},
+  "Exness": {"say_as": "Exness", "voice": "en"},
+  "gold": {"say_as": "gold", "voice": "en"},
+  "Gold": {"say_as": "gold", "voice": "en"},
+  "XAU/USD": {"say_as": "gold dollar", "voice": "en"},
+  "TP": {"say_as": "take profit", "voice": "en"},
+  "SL": {"say_as": "stop loss", "voice": "en"},
+  "support": {"say_as": "support", "voice": "en"},
+  "resistance": {"say_as": "resistance", "voice": "en"},
+  "trade": {"say_as": "trade", "voice": "en"},
+  "buy": {"say_as": "buy", "voice": "en"},
+  "sell": {"say_as": "sell", "voice": "en"},
+  "trailing": {"say_as": "trailing", "voice": "en"},
+  "candle": {"say_as": "candle", "voice": "en"},
+  "spread": {"say_as": "spread", "voice": "en"},
+  "percent": {"say_as": "percent", "voice": "en"}
+}
