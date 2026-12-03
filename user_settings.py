@@ -58,3 +58,35 @@ def set_user_voice(voice_id: str | None = None, *, settings_path: str | Path | N
     """Persists the single fixed Asad voice."""
     _ = voice_id
     return save_user_settings({"selected_voice": ASAD_VOICE_ID}, settings_path=settings_path)
+
+
+def get_user_rr_ratio(
+    config: dict[str, Any],
+    *,
+    settings_path: str | Path | None = None,
+) -> float:
+    """Returns persisted custom TP/SL ratio (1.0..10.0) if saved, else config default."""
+    saved = load_user_settings(settings_path).get("rr_ratio")
+    if saved is not None:
+        try:
+            rv = float(saved)
+            if 1.0 <= rv <= 10.0:
+                return round(rv, 2)
+        except (TypeError, ValueError):
+            pass
+    tcfg = config.get("trading", {})
+    scfg = config.get("strategy", {})
+    raw = tcfg.get("rr_ratio", scfg.get("rr_ratio", 3.0))
+    try:
+        rv = float(raw)
+        return round(min(10.0, max(1.0, rv)), 2)
+    except (TypeError, ValueError):
+        return 3.0
+
+
+def set_user_rr_ratio(ratio: float, *, settings_path: str | Path | None = None) -> Path:
+    """Persists user custom TP/SL ratio cleanly in user_settings.json."""
+    rv = round(float(ratio), 2)
+    if not (1.0 <= rv <= 10.0):
+        raise ValueError("Ratio must be between 1.0 and 10.0.")
+    return save_user_settings({"rr_ratio": rv}, settings_path=settings_path)

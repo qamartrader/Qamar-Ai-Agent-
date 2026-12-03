@@ -290,7 +290,7 @@ def test_state_default_and_lots() -> None:
     state.set_risk_level("High")
     assert state.current_lots() == 0.03
     state.set_risk_level("Low")
-    assert state.current_lots() == 0.01
+    assert state.current_lots() == 0.005
 
 
 def test_state_unknown_level_fallback() -> None:
@@ -331,14 +331,16 @@ def test_config_matches_section_6() -> None:
     assert cfg["trading"]["max_spread"] == 0.60
     assert cfg["trading"]["tp_distance"] == 5.0
     assert cfg["trading"]["sl_distance"] == 3.0
-    assert cfg["trading"]["breakeven_trigger_pct"] == 0.25
-    assert cfg["trading"]["breakeven_offset"] == 0.25
+    assert cfg["trading"]["breakeven_trigger_pct"] == 0.50
+    assert cfg["trading"]["breakeven_offset"] == 0.0
+    assert cfg["trading"]["rr_ratio"] == 3.0
+    assert cfg["trading"]["entry_confirm_timeout_seconds"] == 10.0
     assert cfg["trading"]["trailing_trigger_pct"] == 0.50
     assert cfg["trading"]["trailing_lock_pct"] == 0.30
     assert cfg["strategy"]["name"] == "liquidity_trap"
     assert cfg["strategy"]["min_level_candles"] == 2
     assert cfg["strategy"]["max_sl_distance"] == 5.0
-    assert cfg["strategy"]["rr_ratio"] == 5.0
+    assert cfg["strategy"]["rr_ratio"] == 3.0
     assert cfg["strategy"]["swift_exit_candles"] == 3
     assert cfg["strategy"]["vwam_patterns"] is True
     assert cfg["strategy"]["double_trap_trendlines"] is True
@@ -353,16 +355,20 @@ def test_config_matches_section_6() -> None:
     assert cfg["strategy"]["level_tp_offset"] == 2.00
     assert cfg["strategy"]["allow_naive_bounce"] is False
     assert cfg["strategy"]["min_swing_size"] == 1.00
-    assert cfg["risk"]["lots"] == {"Normal": 0.01, "Medium": 0.02, "High": 0.03, "Low": 0.01}
+    assert cfg["risk"]["lots"] == {"Normal": 0.01, "Medium": 0.02, "High": 0.03, "Low": 0.005}
     assert cfg["risk"]["post_loss_action"] == "none"
     assert cfg["risk"]["balance_point"] is None
     assert cfg["risk"]["daily_loss_limit_pct"] == 3.0
     assert cfg["risk"]["equity_drawdown_lock_pct"] == 5.0
     assert cfg["risk"]["daily_reset_timezone"] == "Asia/Karachi"
     assert cfg["risk"]["daily_reset_hour"] == 0
-    assert cfg["risk"]["max_consecutive_losses"] == 0
+    assert cfg["risk"]["max_consecutive_losses"] == 3
+    assert cfg["risk"]["consecutive_losses"]["max_losses"] == 3
+    assert cfg["risk"]["consecutive_losses"]["post_lock_mode"] == "small_lot"
+    assert cfg["risk"]["consecutive_losses"]["post_lock_first_trade_lot"] == 0.005
     assert cfg["risk"]["max_open_positions"] == 1
     assert cfg["risk"]["max_total_exposure_lots"] == 0.05
+    assert cfg["ai"]["fail_open"] is False
     assert cfg["news_filter"]["minutes_before"] == 15
     assert cfg["news_filter"]["minutes_after"] == 30
     assert cfg["news_filter"]["currencies"] == ["USD"]
@@ -566,7 +572,7 @@ def test_engine_on_trade_closed_and_balance_point() -> None:
         term.balance = 45.0
         assert engine.balance_below_point() is True
         term.balance = None
-        assert engine.balance_below_point() is False
+        assert engine.balance_below_point() is True
 
 
 def test_decide_entry_modes() -> None:
@@ -1082,7 +1088,7 @@ def test_risk_panel_glass_ui_controls() -> None:
             panel.select_risk("High")
             assert state.risk_level() == "High" and state.current_lots() == 0.03
             panel.select_risk("Low")
-            assert state.risk_level() == "Low" and state.current_lots() == 0.01
+            assert state.risk_level() == "Low" and state.current_lots() == 0.005
 
             panel.toggle_voice()
             assert state.voice_on is False
@@ -3813,6 +3819,242 @@ def test_docs_section8_check_docs_vs_config_matches() -> None:
         (tp / "DESIGN.md").write_text("# Broken\nDaily loss limit: Nahi lagana\n", encoding="utf-8")
         drift = check_docs_vs_config(tp)
         assert len(drift) >= 1
+
+
+def test_live_readiness_1_custom_consecutive_losses_modes_and_per_account() -> None:
+    """Live Readiness 1: Custom consecutive losses (default 3, BE unchanged, win=0, post-lock 0.005/confirm/cooldown, per-account)."""
+    from risk_gate import DecisionController, RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["risk"]["daily_loss_limit_pct"] = 25.0
+        cfg["risk"]["equity_drawdown_lock_pct"] = 25.0
+        rg = RiskGate(cfg, project_root=Path(tmp))
+        rg.switch_account("111001")
+        rg.update_account(balance=500.0, equity=500.0)
+
+        # BE close does NOT increase or clear streak; win resets streak to 0
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=497.0, equity=497.0)
+        assert rg.consecutive_losses == 1
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3620.0, volume=0.01, result="closed-sl", explicit_pnl_usd=0.0, balance=497.0, equity=497.0, at_breakeven=True)
+        assert rg.consecutive_losses == 1
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3630.0, volume=0.01, result="closed-tp", explicit_pnl_usd=10.0, balance=507.0, equity=507.0)
+        assert rg.consecutive_losses == 0
+
+        # Account switch isolates streak per account
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=504.0, equity=504.0)
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=501.0, equity=501.0)
+        assert rg.consecutive_losses == 2
+        rg.switch_account("222002")
+        rg.update_account(balance=500.0, equity=500.0)
+        assert rg.consecutive_losses == 0 and rg.is_locked is False
+        rg.switch_account("111001")
+        assert rg.consecutive_losses == 2
+        pre_snap = rg.status_snapshot(rr_ratio=3.0)
+        assert "Lagatar losses: 2/3" in pre_snap["summary"] and "Ratio: 1:3" in pre_snap["summary"]
+
+        # 3rd consecutive loss triggers manual lock
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=498.0, equity=498.0)
+        assert rg.consec_loss_locked is True and rg.is_locked is True
+        snap = rg.status_snapshot(rr_ratio=3.0)
+        assert "LOCKED:" in snap["summary"] and "Lagatar 3 losses" in snap["summary"]
+
+        # Manual reset unlocks & queues post_lock_mode='small_lot' (0.005 for first trade, then resumes 0.01)
+        rg.manual_reset(current_equity=498.0, current_balance=498.0)
+        assert rg.is_locked is False
+        assert rg.resolve_order_lots(0.01) == 0.005
+        rg.consume_post_lock_small_lot()
+        assert rg.resolve_order_lots(0.01) == 0.01
+
+        # Confirm mode requires explicit confirmation via button or 'haan'
+        rg.update_limits(
+            consecutive_losses={"max_losses": 2, "post_lock_mode": "confirm", "lock_reset_mode": "manual"}
+        )
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=495.0, equity=495.0)
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=492.0, equity=492.0)
+        assert rg.consec_loss_locked is True
+        rg.manual_reset(current_equity=492.0, current_balance=492.0)
+        assert rg.post_lock_confirm_pending is True
+        dc = DecisionController(cfg, rg, Journal(Path(tmp) / "j.jsonl"))
+        cand = TrapSignal("buy", "support", 3620.0, 4, 3629.0, 3617.0, "trap", 3, 4)
+        wait_res = dc.evaluate_candidate(
+            live_price=3620.0, candles_count=10, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=False, ai_meta=None, ai_signal=cand,
+            proposed_lots=0.01, open_positions=[], balance=492.0, equity=492.0,
+        )
+        assert not wait_res.approved and wait_res.reason_code == "post_lock_confirmation"
+        rg.confirm_post_lock_trade()
+        assert rg.post_lock_confirm_pending is False
+
+        # Cooldown + auto unlock mode
+        rg.update_limits(
+            consecutive_losses={
+                "max_losses": 1, "lock_duration": "cooldown", "cooldown_minutes": 1, "lock_reset_mode": "auto", "post_lock_mode": "normal"
+            }
+        )
+        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=489.0, equity=489.0)
+        assert rg.consec_loss_locked is True
+        rg.consec_lock_until = datetime(2020, 1, 1, tzinfo=rg._tz).isoformat(timespec="seconds")
+        rg.update_account(balance=489.0, equity=489.0)
+        assert rg.consec_loss_locked is False
+
+
+def test_live_readiness_2_breakeven_50pct_cost_to_cost_and_trailing() -> None:
+    """Live Readiness 2: 25% skipped, 50% cost-to-cost BE (SL = entry), and 50%+ trailing protection without moving backwards."""
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        engine.trailing_trigger_pct = 0.75  # Isolate 50% BE first, then 75% trailing
+        term.is_live_terminal = True  # type: ignore[attr-defined]
+        broker_row = {"raw": "XAU/USD Buy 0.01 3,620.00", "numbers": [0.01, 3620.0], "sl_price": 3617.0, "tp_price": 3630.0, "has_tp": True, "has_sl": True}
+        term.get_open_positions = lambda: [dict(broker_row)]  # type: ignore[method-assign]
+        term.modify_position_sl = lambda new_sl: broker_row.__setitem__("sl_price", round(float(new_sl), 2))  # type: ignore[method-assign]
+
+        trade = Trade("buy", 3620.0, 3630.0, 3617.0, 0.01, "2026-12-03T12:00:00", status="open")
+        fail_state = {"count": 0, "last_fail": 0.0}
+
+        # 25% & 45% must NOT move SL (25% BE completely removed)
+        engine._try_trailing(trade, 3622.50, fail_state, current_positions=[broker_row])
+        assert trade.sl == 3617.0 and trade.breakeven_on is False
+        engine._try_trailing(trade, 3624.50, fail_state, current_positions=[broker_row])
+        assert trade.sl == 3617.0 and trade.breakeven_on is False
+
+        # 50% moves Buy SL strictly to cost-to-cost entry (3620.00 >= entry)
+        engine._try_trailing(trade, 3625.00, fail_state, current_positions=[broker_row])
+        assert trade.breakeven_on is True and trade.sl == 3620.0
+
+        # 75% moves SL forward to 30% trailing lock (3623.00), never backward
+        engine._try_trailing(trade, 3627.50, fail_state, current_positions=[broker_row])
+        assert trade.trailing_on is True and trade.sl == 3623.0
+
+
+def test_live_readiness_3_custom_rr_ratio_live_validation_and_persistence() -> None:
+    """Live Readiness 3: Custom TP/SL Ratio defaults to 1:3, rejects <1 or >10, and persists across restart."""
+    import shutil
+    from agent import Agent
+    from strategy import LiquidityTrapStrategy
+    from user_settings import get_user_rr_ratio, set_user_rr_ratio
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_file = Path(tmp) / "config.yaml"
+        shutil.copy2(PROJECT_ROOT / "config.yaml", cfg_file)
+        settings_file = Path(tmp) / "user_settings.json"
+
+        agent = Agent(cfg_file, user_settings_path=settings_file)
+        assert agent.strategy.rr_ratio == 3.0 and agent.state.rr_ratio == 3.0
+
+        # Invalid out-of-range ratios MUST be rejected while keeping current ratio
+        for bad in (0.5, 11.0):
+            raised = False
+            try:
+                agent.on_risk_limits_save({"rr_ratio": bad})
+            except ValueError:
+                raised = True
+            assert raised and agent.strategy.rr_ratio == 3.0
+
+        # Live change to 1:5 applies to strategy, state, and config.yaml
+        agent.on_risk_limits_save({"rr_ratio": 5.0})
+        assert agent.strategy.rr_ratio == 5.0
+        assert agent.state.rr_ratio == 5.0
+        assert "Ratio: 1:5" in agent.state.risk_summary
+
+        # Restart Agent -> custom ratio survives via config.yaml + user_settings.json
+        agent_reloaded = Agent(cfg_file, user_settings_path=settings_file)
+        assert agent_reloaded.strategy.rr_ratio == 5.0
+        assert agent_reloaded.state.rr_ratio == 5.0
+
+        # Verify custom settings persistence helper
+        set_user_rr_ratio(2.0, settings_path=settings_file)
+        cfg2 = load_config(cfg_file)
+        assert get_user_rr_ratio(cfg2, settings_path=settings_file) == 2.0
+
+        # Default ratio 3.0 cleanly inside LiquidityTrapStrategy
+        strat = LiquidityTrapStrategy(_base_config())
+        assert strat.rr_ratio == 3.0
+
+
+def test_live_readiness_4_ai_fail_open_false_offline_waits() -> None:
+    """Live Readiness 4: ai.fail_open=False (default) puts offline/no-key AI into WAIT instead of blind trade."""
+    from ai_advisor import AIAdvisor
+    from risk_gate import DecisionController, RiskGate
+    from strategy import LiquidityTrapStrategy
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        assert cfg["ai"]["fail_open"] is False
+        adv = AIAdvisor(cfg, project_root=Path(tmp))
+        strat = LiquidityTrapStrategy(cfg)
+        base = datetime(2026, 12, 3, 10, 0)
+        for i in range(6):
+            strat.builder.candles.append(_c(base, i, 3620.0 + i * 0.2, 3621.0 + i * 0.2, 3619.5 + i * 0.2, 3620.2 + i * 0.2))
+        cand = TrapSignal("buy", "support", 3620.0, 5, 3629.0, 3617.0, "trap", 3, 4)
+
+        sig, meta = adv.evaluate(strat, 3620.5, cand, spread=0.2)
+        assert sig is None and meta["fail_open"] is False and "offline hai" in meta["reason"]
+
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "rs.json")
+        dc = DecisionController(cfg, rg, Journal(Path(tmp) / "j.jsonl"))
+        out = dc.evaluate_candidate(
+            live_price=3620.5, candles_count=6, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=True, ai_meta=meta, ai_signal=sig,
+            proposed_lots=0.01, open_positions=[], balance=500.0, equity=500.0,
+        )
+        assert not out.approved and out.decision == "WAIT" and out.reason_code == "ai_offline"
+
+
+def test_live_readiness_5_fail_closed_gaps_volume_005_and_entry_10s() -> None:
+    """Live Readiness 5: Broker fail-closed verify, corrupt state lock, partial config guard, 0.005 lot format, 10s entry + screenshot."""
+    from config_loader import audit_partial_config, load_config_safe
+    from risk_gate import RiskGate
+    from state import format_lot
+    from terminal import ExnessTerminal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A) Corrupt risk_state.json -> starts LOCKED + alert instead of clean silent pass
+        bad_state = Path(tmp) / "bad_rs.json"
+        bad_state.write_text("{CORRUPT-JSON", encoding="utf-8")
+        cfg = _base_config()
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=bad_state)
+        assert rg.corrupt_state_locked is True and rg.is_locked is True
+        rg.manual_reset(current_equity=500.0, current_balance=500.0)
+        assert rg.corrupt_state_locked is False and rg.is_locked is False
+
+        # B) Partial config missing critical sections -> paused alert
+        partial_cfg = Path(tmp) / "partial.yaml"
+        partial_cfg.write_text("agent_name: Qamar AI agent FX\ntrading:\n  poll_seconds: 2\n", encoding="utf-8")
+        _, crit_errs = audit_partial_config({"agent_name": "Qamar AI agent FX", "trading": {"poll_seconds": 2}})
+        assert crit_errs
+        loaded_p, p_err = load_config_safe(partial_cfg)
+        assert p_err is not None and loaded_p["safety"]["config_error_paused"] is True
+
+        # C) 0.005 safe lot format & Terminal set_volume precision
+        assert format_lot(0.005) == "0.005" and format_lot(0.01) == "0.01"
+        term_dummy = ExnessTerminal(cfg)
+        captured: list[tuple[str, float]] = []
+
+        class _FakeInp:
+            def input_value(self, timeout: int = 3000) -> str:
+                return "0.005"
+
+        term_dummy._find_first_available_input = lambda labels: _FakeInp()  # type: ignore[method-assign]
+        term_dummy._fill_and_verify = lambda fld, target, fmt, tol, name, **kw: captured.append((fmt, float(target)))  # type: ignore[method-assign]
+        term_dummy.set_volume(0.005)
+        assert captured == [(".3f", 0.005)]
+
+        # D) Live broker verification fail-closed on missing metadata & 10s unconfirmed entry screenshot
+        engine, term, journal, _, _ = _make_engine(tmp)
+        term.is_live_terminal = True  # type: ignore[attr-defined]
+        engine.entry_confirm_timeout_s = 0.05
+        # Missing metadata in live mode -> fail-closed
+        term.positions = [{"raw": "XAU/USD Buy", "numbers": [3620.0]}]
+        assert engine._verify_broker_tpsl_attached() is False
+        assert engine._verify_broker_sl(3621.0) is False
+
+        # Entry count didn't exceed baseline -> waits cleanly, screenshots error_entry_unconfirmed.png, no trade open
+        shots: list[str] = []
+        term.positions = []
+        term.screenshot = lambda name: shots.append(name)  # type: ignore[method-assign]
+        opened = engine.open_trade("buy", reason="no-confirm-test", tp=3630.0, sl=3617.0, known_positions=[])
+        assert opened is None and "error_entry_unconfirmed.png" in shots
 
 
 def main() -> int:

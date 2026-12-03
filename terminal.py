@@ -684,8 +684,8 @@ class ExnessTerminal:
                         pass
                     if open_price is not None:
                         nums = [open_price] + [n for n in nums if n != open_price]
-                    has_tp = True
-                    has_sl = True
+                    has_tp = False
+                    has_sl = False
                     tp_price = None
                     sl_price = None
                     volume_val = None
@@ -748,7 +748,16 @@ class ExnessTerminal:
                         if retry_rows.count() == 0:
                             self.last_positions_readable = True
                             self.last_positions_error = None
-                            return [{"raw": f"{self.symbol} open ({int(badge_num)})", "numbers": [], "has_tp": False, "has_sl": False}]
+                            return [
+                                {
+                                    "raw": f"{self.symbol} open ({int(badge_num)})",
+                                    "numbers": [],
+                                    "has_tp": False,
+                                    "has_sl": False,
+                                    "tp_price": None,
+                                    "sl_price": None,
+                                }
+                            ]
                         for r_idx in range(retry_rows.count()):
                             r_txt = self._read_row_text(retry_rows.nth(r_idx))
                             if self.symbol_key in r_txt.upper():
@@ -823,9 +832,12 @@ class ExnessTerminal:
             )
 
     def set_volume(self, lots: float) -> None:
-        """Volume field bhar kar parh kar tasdeeq karta hai (farq <= 0.001)."""
+        """Volume field bhar kar parh kar tasdeeq karta hai (0.005 -> .3f, 0.01+ -> .2f)."""
         field = self._find_first_available_input(["Volume", "Lots"])
-        self._fill_and_verify(field, lots, ".2f", 0.001, "Volume")
+        has_milli = abs(round(float(lots), 2) - float(lots)) > 1e-6
+        fmt = ".3f" if has_milli else ".2f"
+        tol = 0.0005 if has_milli else 0.001
+        self._fill_and_verify(field, float(lots), fmt, tol, "Volume")
 
     def click_trade_button(self, side: str) -> None:
         """Fresh Buy/Sell button par ek hi click aur optional confirmation dialog check."""

@@ -6,6 +6,14 @@ import threading
 from typing import Any
 
 
+def format_lot(lots: float) -> str:
+    """Formats lot sizes cleanly (2 decimals normally, 3 decimals for micro lots like 0.005)."""
+    val = float(lots)
+    if abs(val * 100.0 - round(val * 100.0)) > 1e-5:
+        return f"{val:.3f}"
+    return f"{val:.2f}"
+
+
 class AgentState:
     """Qamar AI agent FX ki maujooda haalat ko thread-safe tareeqe se rakhta hai."""
 
@@ -46,10 +54,17 @@ class AgentState:
         self._trade_info: str = "No open trade"
         self._risk_locked: bool = False
         self._risk_lock_reason: str = ""
-        self._risk_summary: str = (
-            f"Risk Gate: Daily {float(risk_cfg.get('daily_loss_limit_pct', 3.0)):.1f}% | "
-            f"DD {float(risk_cfg.get('equity_drawdown_lock_pct', 5.0)):.1f}%"
+        self._rr_ratio: float = round(
+            float(config.get("trading", {}).get("rr_ratio", config.get("strategy", {}).get("rr_ratio", 3.0))),
+            2,
         )
+        cl_cfg = risk_cfg.get("consecutive_losses", {})
+        max_cl = int(cl_cfg.get("max_losses", risk_cfg.get("max_consecutive_losses", 3)))
+        self._risk_summary: str = (
+            f"Lagatar losses: 0/{max_cl} | Ratio: 1:{self._rr_ratio:g} | "
+            f"Daily {float(risk_cfg.get('daily_loss_limit_pct', 3.0)):.1f}%"
+        )
+        self._post_lock_confirm_pending: bool = False
 
     def risk_level(self) -> str:
         with self._lock:
@@ -192,15 +207,36 @@ class AgentState:
         with self._lock:
             return self._risk_summary
 
+    @property
+    def rr_ratio(self) -> float:
+        with self._lock:
+            return self._rr_ratio
+
+    def set_rr_ratio(self, ratio: float) -> None:
+        with self._lock:
+            self._rr_ratio = round(float(ratio), 2)
+
+    @property
+    def post_lock_confirm_pending(self) -> bool:
+        with self._lock:
+            return self._post_lock_confirm_pending
+
+    def set_post_lock_confirm_pending(self, pending: bool) -> None:
+        with self._lock:
+            self._post_lock_confirm_pending = bool(pending)
+
     def set_risk_status(
         self,
         *,
         locked: bool,
         reason: str = "",
         summary: str = "",
+        confirm_pending: bool | None = None,
     ) -> None:
         with self._lock:
             self._risk_locked = bool(locked)
             self._risk_lock_reason = str(reason or "")
             if summary:
                 self._risk_summary = str(summary)
+            if confirm_pending is not None:
+                self._post_lock_confirm_pending = bool(confirm_pending)

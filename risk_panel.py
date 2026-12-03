@@ -22,8 +22,8 @@ from glass_renderer import (
     make_switch_track_image,
 )
 from news_filter import NewsFilter
-from state import AgentState
-from user_settings import ASAD_VOICE_ID
+from state import AgentState, format_lot
+from user_settings import ASAD_VOICE_ID, get_user_rr_ratio, set_user_rr_ratio
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 _CHAT_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
@@ -53,6 +53,7 @@ class RiskPanel:
         user_settings_path: str | Path | None = None,
         on_risk_reset: Callable[[], Any] | None = None,
         on_risk_limits_save: Callable[[dict[str, Any]], Any] | None = None,
+        on_post_lock_confirm: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -73,6 +74,7 @@ class RiskPanel:
         self.user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
         self.on_risk_reset = on_risk_reset
         self.on_risk_limits_save = on_risk_limits_save
+        self.on_post_lock_confirm = on_post_lock_confirm
 
         self.agent_name = str(config.get("agent_name", "Qamar AI agent FX"))
         self.hotkey = str(config.get("safety", {}).get("kill_switch_hotkey", "ctrl+shift+x"))
@@ -297,8 +299,9 @@ class RiskPanel:
             ring = c.create_image(44, cy, image=self._sprites["orb_off"], tags=(tag,))
             dot = c.create_oval(0, 0, 0, 0, fill="", outline="", state="hidden")
             lbl = c.create_text(66, cy, anchor="w", text=level, font=("Segoe UI", 10, "bold"), fill="#0f172a", tags=(tag,))
-            lot_str = f"{lot:.2f} lot  \u2022  TBD" if level.lower() == "low" else f"{lot:.2f} lot"
-            lot_col = "#ea580c" if level.lower() == "low" else "#1d4ed8"
+            lot_txt = format_lot(lot)
+            lot_str = f"{lot_txt} lot  \u2022  Safe" if level.lower() == "low" else f"{lot_txt} lot"
+            lot_col = "#047857" if level.lower() == "low" else "#1d4ed8"
             badge = c.create_text(self.WIDTH - 38, cy, anchor="e", text=lot_str, font=("Segoe UI", 9, "bold"), fill=lot_col, tags=(tag,))
 
             self._risk_rows[level] = {"bg": bg, "ring": ring, "dot": dot, "lbl": lbl, "badge": badge}
@@ -487,6 +490,16 @@ class RiskPanel:
             self.on_start()
 
     def _handle_risk_reset(self) -> None:
+        if self.state.post_lock_confirm_pending and not self.state.risk_locked:
+            if callable(self.on_post_lock_confirm):
+                try:
+                    self.on_post_lock_confirm()
+                except Exception as exc:
+                    print(f"[Panel warning] Post-lock confirm failed: {exc}")
+            else:
+                self.state.set_post_lock_confirm_pending(False)
+            self._sync_controls()
+            return
         if callable(self.on_risk_reset):
             try:
                 self.on_risk_reset()
@@ -517,7 +530,7 @@ class RiskPanel:
 
         win = tk.Toplevel(self.root)
         win.title(f"{self.agent_name} - Risk Safety Limits")
-        win.geometry("430x380")
+        win.geometry("465x565")
         win.configure(bg="#04070e")
         win.resizable(False, False)
         if self._icon_img is not None:
@@ -532,20 +545,27 @@ class RiskPanel:
 
         tk.Label(
             card,
-            text="Deterministic Risk Gate (Veto-Only Protection)",
+            text="Deterministic Risk Gate & Custom Live Limits",
             bg="#f0f7ff", fg="#0f172a", font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", padx=12, pady=(10, 2))
         tk.Label(
             card,
-            text="Safety locks never modify open TP/SL and only unlock via Manual Reset.",
+            text="Safety locks never modify open TP/SL. Custom ratio & loss rules apply live.",
             bg="#f0f7ff", fg="#475569", font=("Segoe UI", 8),
-        ).pack(anchor="w", padx=12, pady=(0, 8))
+        ).pack(anchor="w", padx=12, pady=(0, 6))
 
         rcfg = self.config.get("risk", {})
+        cl_cfg = rcfg.get("consecutive_losses", {})
+        if not isinstance(cl_cfg, dict):
+            cl_cfg = {}
+        cur_rr = round(float(getattr(self.state, "rr_ratio", get_user_rr_ratio(self.config, settings_path=self.user_settings_path))), 2)
         fields = [
+            ("rr_ratio", "TP/SL Risk-Reward Ratio (1:X, 1.0-10.0):", f"{cur_rr:g}"),
             ("daily_loss_limit_pct", "Daily Loss Limit (% equity, 0=off):", str(rcfg.get("daily_loss_limit_pct", 3.0))),
             ("equity_drawdown_lock_pct", "Equity Drawdown Lock (% peak, 0=off):", str(rcfg.get("equity_drawdown_lock_pct", 5.0))),
-            ("max_consecutive_losses", "Max Consecutive Losses (0=off):", str(rcfg.get("max_consecutive_losses", 0))),
+            ("max_consecutive_losses", "Max Consecutive Losses (0=off):", str(cl_cfg.get("max_losses", rcfg.get("max_consecutive_losses", 3)))),
+            ("cooldown_minutes", "Loss Cooldown Minutes (if cooldown):", str(cl_cfg.get("cooldown_minutes", 60))),
+            ("post_lock_first_trade_lot", "Post-Lock Safe First Lot:", format_lot(float(cl_cfg.get("post_lock_first_trade_lot", 0.005)))),
             ("max_open_positions", "Max Open Positions:", str(rcfg.get("max_open_positions", 1))),
             ("max_total_exposure_lots", "Max Total Exposure (lots):", str(rcfg.get("max_total_exposure_lots", 0.05))),
             ("daily_reset_hour", "Karachi Reset Hour (0-23 PKT):", str(rcfg.get("daily_reset_hour", 0))),
@@ -556,32 +576,78 @@ class RiskPanel:
         for idx, (key, label, initial) in enumerate(fields):
             tk.Label(
                 form, text=label, bg="#f0f7ff", fg="#0f172a", font=("Segoe UI", 8, "bold"), anchor="w",
-            ).grid(row=idx, column=0, sticky="w", pady=4)
+            ).grid(row=idx, column=0, sticky="w", pady=3)
             sv = tk.StringVar(value=initial)
             tk.Entry(
-                form, textvariable=sv, width=10, font=("Segoe UI", 9), bg="#ffffff", relief="solid", bd=1,
-            ).grid(row=idx, column=1, sticky="e", padx=(10, 0), pady=4)
+                form, textvariable=sv, width=12, font=("Segoe UI", 9), bg="#ffffff", relief="solid", bd=1,
+            ).grid(row=idx, column=1, sticky="e", padx=(10, 0), pady=3)
+            vars_map[key] = sv
+
+        dropdowns = [
+            ("lock_duration", "Consecutive Loss Lock Duration:", str(cl_cfg.get("lock_duration", "day")), ("day", "cooldown", "manual")),
+            ("lock_reset_mode", "Consecutive Loss Lock Unlock:", str(cl_cfg.get("lock_reset_mode", "manual")), ("manual", "auto")),
+            ("post_lock_mode", "Post-Lock Next Trade Mode:", str(cl_cfg.get("post_lock_mode", "small_lot")), ("small_lot", "confirm", "normal")),
+        ]
+        base_row = len(fields)
+        for offset, (key, label, initial, choices) in enumerate(dropdowns):
+            tk.Label(
+                form, text=label, bg="#f0f7ff", fg="#0f172a", font=("Segoe UI", 8, "bold"), anchor="w",
+            ).grid(row=base_row + offset, column=0, sticky="w", pady=3)
+            val = initial.strip().lower()
+            if val not in choices:
+                val = choices[0]
+            sv = tk.StringVar(value=val)
+            om = tk.OptionMenu(form, sv, *choices)
+            om.configure(font=("Segoe UI", 8, "bold"), bg="#ffffff", fg="#0f172a", highlightthickness=1, width=10)
+            om.grid(row=base_row + offset, column=1, sticky="e", padx=(10, 0), pady=3)
             vars_map[key] = sv
         form.grid_columnconfigure(0, weight=1)
 
         msg_lbl = tk.Label(
-            card, text="Values save live & persist to config.yaml.", bg="#f0f7ff", fg="#64748b", font=("Segoe UI", 8),
+            card, text="Values apply live & persist to config.yaml + user_settings.json.", bg="#f0f7ff", fg="#64748b", font=("Segoe UI", 8),
         )
         msg_lbl.pack(anchor="w", padx=12, pady=(6, 6))
 
         def _save_limits() -> None:
             try:
-                updates = {
-                    "daily_loss_limit_pct": max(0.0, float(vars_map["daily_loss_limit_pct"].get().strip())),
-                    "equity_drawdown_lock_pct": max(0.0, float(vars_map["equity_drawdown_lock_pct"].get().strip())),
-                    "max_consecutive_losses": max(0, int(float(vars_map["max_consecutive_losses"].get().strip()))),
-                    "max_open_positions": max(1, int(float(vars_map["max_open_positions"].get().strip()))),
-                    "max_total_exposure_lots": max(0.0, float(vars_map["max_total_exposure_lots"].get().strip())),
-                    "daily_reset_hour": max(0, min(23, int(float(vars_map["daily_reset_hour"].get().strip())))),
-                }
+                rr_ratio = float(vars_map["rr_ratio"].get().strip())
+                daily_loss = max(0.0, float(vars_map["daily_loss_limit_pct"].get().strip()))
+                dd_lock = max(0.0, float(vars_map["equity_drawdown_lock_pct"].get().strip()))
+                max_consec = max(0, int(float(vars_map["max_consecutive_losses"].get().strip())))
+                cooldown_mins = max(1, int(float(vars_map["cooldown_minutes"].get().strip())))
+                post_lot = max(0.001, float(vars_map["post_lock_first_trade_lot"].get().strip()))
+                max_pos = max(1, int(float(vars_map["max_open_positions"].get().strip())))
+                max_exp = max(0.0, float(vars_map["max_total_exposure_lots"].get().strip()))
+                reset_hr = max(0, min(23, int(float(vars_map["daily_reset_hour"].get().strip()))))
             except ValueError:
                 msg_lbl.configure(text="Please enter valid numbers in all fields.", fg="#dc2626")
                 return
+
+            if rr_ratio < 1.0 or rr_ratio > 10.0:
+                msg_lbl.configure(text="TP/SL Ratio must be between 1.0 and 10.0 (kept previous ratio).", fg="#dc2626")
+                return
+
+            lock_duration = vars_map["lock_duration"].get().strip().lower()
+            lock_reset_mode = vars_map["lock_reset_mode"].get().strip().lower()
+            post_lock_mode = vars_map["post_lock_mode"].get().strip().lower()
+            updates: dict[str, Any] = {
+                "rr_ratio": rr_ratio,
+                "daily_loss_limit_pct": daily_loss,
+                "equity_drawdown_lock_pct": dd_lock,
+                "max_consecutive_losses": max_consec,
+                "max_open_positions": max_pos,
+                "max_total_exposure_lots": max_exp,
+                "daily_reset_hour": reset_hr,
+                "consecutive_losses": {
+                    "max_losses": max_consec,
+                    "count_mode": "realized_only",
+                    "lock_duration": lock_duration,
+                    "cooldown_minutes": cooldown_mins,
+                    "lock_reset_mode": lock_reset_mode,
+                    "post_lock_mode": post_lock_mode,
+                    "post_lock_first_trade_lot": post_lot,
+                },
+            }
 
             if callable(self.on_risk_limits_save):
                 try:
@@ -590,8 +656,23 @@ class RiskPanel:
                     msg_lbl.configure(text=f"Save failed: {exc}", fg="#dc2626")
                     return
             else:
-                self.config.setdefault("risk", {}).update(updates)
-            msg_lbl.configure(text="Saved! New risk limits are active now.", fg="#15803d")
+                self.config.setdefault("trading", {})["rr_ratio"] = rr_ratio
+                self.config.setdefault("strategy", {})["rr_ratio"] = rr_ratio
+                rc = self.config.setdefault("risk", {})
+                for k, v in updates.items():
+                    if k != "rr_ratio":
+                        rc[k] = v
+                self.state.set_rr_ratio(rr_ratio)
+                set_user_rr_ratio(rr_ratio, settings_path=self.user_settings_path)
+            min_rr = float(self.config.get("ai", {}).get("min_rr", 2.0))
+            if rr_ratio < min_rr:
+                msg_lbl.configure(
+                    text=f"Saved! Warning: Ratio 1:{rr_ratio:g} is below AI min_rr ({min_rr:g}).",
+                    fg="#b45309",
+                )
+            else:
+                msg_lbl.configure(text=f"Saved! Live active now (Ratio 1:{rr_ratio:g}).", fg="#15803d")
+            self._sync_controls()
 
         btn_row = tk.Frame(card, bg="#f0f7ff")
         btn_row.pack(fill="x", padx=12, pady=(4, 10))
@@ -1068,17 +1149,18 @@ class RiskPanel:
             "   - Get your free Qamar AI key (see README Section 3 Setup Guide), click the\n"
             "     'AI Key' button, paste it, and press 'Save Key' (stored in ai_key.txt).\n\n"
             "2. RISK LEVEL & DETERMINISTIC RISK GATE\n"
-            "   - Risk Level: Normal (0.01 lot), Medium (0.02), High (0.03), Low (TBD).\n"
-            "   - Click 'Risk' to configure Daily Loss Limit % (3% default, Asia/Karachi reset),\n"
-            "     Equity Drawdown Lock % (5% default), Consecutive Losses & Exposure.\n"
+            "   - Risk Level: Normal (0.01 lot), Medium (0.02), High (0.03), Low (0.005 Safe).\n"
+            "   - Click 'Risk' to configure Custom TP/SL Ratio (default 1:3, 1.0-10.0),\n"
+            "     Daily Loss Limit % (3% default, Asia/Karachi reset), Equity Drawdown % (5%),\n"
+            "     Custom Consecutive Loss Rules (default 3, lock duration, post-lock 0.005 safe lot).\n"
             "   - If a safety lock triggers, new trades stop while open trade TP/SL stays\n"
             "     untouched. Press the 'Reset' button on the panel to resume trading.\n\n"
             "3. LIQUIDITY-TRAP STRATEGY & STRICT TP/SL\n"
             "   - Watches M15/M5/M1 zones; enters on confirmed trap reversals & W-wait\n"
             "     to W-pattern breach / trendline sweep without premature exits.\n"
-            "   - Every trade attaches verified TP & SL on Exness. In strict fidelity mode,\n"
-            "     SL trails automatically at >=50% profit (30% lock) after broker SL confirm\n"
-            "     (pre-strict 25% BE logs remain historical only).\n\n"
+            "   - Every trade attaches verified TP & SL on Exness (default 1:3 custom ratio).\n"
+            "     At >=50% profit, cost-to-cost Breakeven (SL = entry) activates alongside\n"
+            "     30% trailing lock after broker SL confirmation.\n\n"
             "4. LIVE CHAT & VOICE CALL (ASAD)\n"
             "   - Header 'Chat' switch: open/hide synced Live Chat anytime (closing\n"
             "     Chat keeps trading running).\n"
@@ -1198,16 +1280,29 @@ class RiskPanel:
             g_sprite = "btn_aqua_guide_h" if self._hover_target == "btn_guide" else "btn_aqua_guide"
             c.itemconfigure(self._guide_btn_ids["bg"], image=self._sprites[g_sprite])
 
+        if getattr(self, "_risk_text", 0) and getattr(self, "_risk_pill", 0):
+            c.itemconfigure(self._risk_text, text=self.state.risk_summary)
+            if self.state.risk_locked:
+                c.itemconfigure(self._risk_pill, image=self._sprites["sub_risk_alert"])
+                c.itemconfigure(self._risk_text, fill="#991b1b")
+            else:
+                c.itemconfigure(self._risk_pill, image=self._sprites["sub_risk"])
+                c.itemconfigure(self._risk_text, fill="#0f172a")
+
         if self._reset_btn_ids:
             hov_rs = self._hover_target == "btn_reset"
             if self.state.risk_locked:
                 rs_sprite = "btn_reset_hot_h" if hov_rs else "btn_reset_hot"
                 c.itemconfigure(self._reset_btn_ids["bg"], image=self._sprites[rs_sprite])
-                c.itemconfigure(self._reset_btn_ids["txt"], fill="#ffffff")
+                c.itemconfigure(self._reset_btn_ids["txt"], text="Reset", fill="#ffffff")
+            elif self.state.post_lock_confirm_pending:
+                rs_sprite = "btn_reset_hot_h" if hov_rs else "btn_reset_hot"
+                c.itemconfigure(self._reset_btn_ids["bg"], image=self._sprites[rs_sprite])
+                c.itemconfigure(self._reset_btn_ids["txt"], text="Confirm", fill="#ffffff")
             else:
                 rs_sprite = "btn_reset_h" if hov_rs else "btn_reset"
                 c.itemconfigure(self._reset_btn_ids["bg"], image=self._sprites[rs_sprite])
-                c.itemconfigure(self._reset_btn_ids["txt"], fill="#0f172a")
+                c.itemconfigure(self._reset_btn_ids["txt"], text="Reset", fill="#0f172a")
 
         if self._call_mic_btn_ids:
             hov_m = self._hover_target == "btn_call_mic"

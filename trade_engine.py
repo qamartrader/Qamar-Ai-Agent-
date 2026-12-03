@@ -9,8 +9,8 @@ import time
 from typing import Any, Callable
 
 from journal import Journal
-from state import AgentState
-from terminal import ControlNotFoundError, TerminalError
+from state import AgentState, format_lot
+from terminal import ControlNotFoundError, ExnessTerminal, TerminalError
 from voice import Voice
 
 GOLD_MIN_PRICE = 1000.0
@@ -109,11 +109,12 @@ class TradeEngine:
         self.poll_seconds = float(trading.get("poll_seconds", 2))
         self.tp_distance = float(trading.get("tp_distance", 5.0))
         self.sl_distance = float(trading.get("sl_distance", 3.0))
-        self.breakeven_trigger_pct = float(trading.get("breakeven_trigger_pct", 0.25))
-        self.breakeven_offset = float(trading.get("breakeven_offset", 0.25))
+        self.breakeven_trigger_pct = float(trading.get("breakeven_trigger_pct", 0.50))
+        self.breakeven_offset = float(trading.get("breakeven_offset", 0.0))
         self.trailing_trigger_pct = float(trading.get("trailing_trigger_pct", 0.50))
         self.trailing_lock_pct = float(trading.get("trailing_lock_pct", 0.30))
         self.tpsl_fidelity = str(trading.get("tpsl_fidelity", "strict")).strip().lower() or "strict"
+        self.entry_confirm_timeout_s = float(trading.get("entry_confirm_timeout_seconds", 10.0))
         self.tp_sl_retry_seconds = 10.0
         self.reconcile_interval_seconds = float(trading.get("reconcile_interval_seconds", 60.0))
         self.tpsl_retry_pause_s = float(trading.get("tpsl_retry_pause_seconds", 0.3))
@@ -122,6 +123,8 @@ class TradeEngine:
         self._last_click_mono = 0.0
         self._last_click_sig: tuple[str, float | None, float | None] | None = None
         self._last_entry_positions: list[dict[str, Any]] = []
+        self._entry_baseline_count: int = 0
+        self.broker_unverified_halt: bool = False
         self.active_trade: Trade | None = None
 
     def _fail(
@@ -137,36 +140,55 @@ class TradeEngine:
         self.voice.say(voice_msg)
         self.journal.record(event, reason=reason, **fields)
 
-    def _wait_for_entry(self, side: str, timeout_s: float = 5.0) -> float | None:
+    def _wait_for_entry(self, side: str, timeout_s: float = 10.0) -> float | None:
         """Positions list se gold range (1000..10000) mein asal entry price dhoondhta hai."""
-        deadline = time.monotonic() + timeout_s
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        baseline = int(getattr(self, "_entry_baseline_count", 0) or 0)
+        deadline = time.monotonic() + float(timeout_s)
         last_positions: list[dict[str, Any]] = []
         while True:
-            last_positions = self.terminal.get_open_positions()
+            last_positions = list(self.terminal.get_open_positions() or [])
             self._last_entry_positions = list(last_positions)
-            for pos in last_positions:
-                for num in pos.get("numbers", []):
-                    if GOLD_MIN_PRICE <= float(num) <= GOLD_MAX_PRICE:
-                        return float(num)
+            count_ok = (len(last_positions) > baseline) if live_mode else bool(last_positions)
+            if count_ok:
+                candidates = last_positions[baseline:] if (live_mode and len(last_positions) > baseline) else last_positions
+                for pos in candidates or last_positions:
+                    op = pos.get("open_price")
+                    if op is not None and GOLD_MIN_PRICE <= float(op) <= GOLD_MAX_PRICE:
+                        return float(op)
+                    for num in pos.get("numbers", []):
+                        if GOLD_MIN_PRICE <= float(num) <= GOLD_MAX_PRICE:
+                            return float(num)
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.5)
+            time.sleep(min(0.5, max(0.01, deadline - time.monotonic())))
 
-        if last_positions:
+        if last_positions and (not live_mode or len(last_positions) > baseline):
             mid = self.terminal.get_mid_price()
             if mid is not None and GOLD_MIN_PRICE <= mid <= GOLD_MAX_PRICE:
                 return float(mid)
         return None
 
     def _verify_broker_tpsl_attached(self) -> bool:
-        """Confirms TP and SL exist on Exness row when broker row exposes price metadata."""
-        if not any("tp_price" in p or "sl_price" in p for p in self._last_entry_positions):
+        """Confirms TP and SL exist on Exness row (fail-closed when live metadata missing)."""
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        positions = list(self.terminal.get_open_positions() or [])
+        if not positions:
+            positions = list(self._last_entry_positions)
+        has_meta = any(
+            ("tp_price" in p or "sl_price" in p or "has_tp" in p or "has_sl" in p)
+            for p in positions
+        )
+        if not live_mode and not has_meta:
             return True
-        positions = self.terminal.get_open_positions()
+        if live_mode and not positions:
+            return False
         for pos in positions:
-            if "has_tp" in pos or "has_sl" in pos:
-                return bool(pos.get("has_tp")) and bool(pos.get("has_sl"))
-        return len(positions) > 0
+            tp_ok = bool(pos.get("has_tp")) if "has_tp" in pos else (pos.get("tp_price") is not None)
+            sl_ok = bool(pos.get("has_sl")) if "has_sl" in pos else (pos.get("sl_price") is not None)
+            if tp_ok and sl_ok:
+                return True
+        return False
 
     def _verify_broker_sl(
         self,
@@ -175,11 +197,12 @@ class TradeEngine:
         *,
         current_positions: list[dict[str, Any]] | None = None,
     ) -> bool:
-        """Verifies broker row shows expected SL price when broker exposes row SL metadata."""
-        if current_positions is not None and not any("sl_price" in p for p in current_positions):
-            return True
-        positions = self.terminal.get_open_positions()
+        """Verifies broker row shows expected SL price (fail-closed when metadata present or live Exness)."""
         live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        has_cur_meta = any(("sl_price" in p or "has_sl" in p) for p in (current_positions or []))
+        if current_positions is not None and not has_cur_meta and not isinstance(self.terminal, ExnessTerminal):
+            return True
+        positions = list(self.terminal.get_open_positions() or [])
         saw_sl_field = False
         for pos in positions:
             sl_val = pos.get("sl_price")
@@ -190,7 +213,7 @@ class TradeEngine:
                         return True
                 except (TypeError, ValueError):
                     pass
-        if saw_sl_field or live_mode:
+        if live_mode or saw_sl_field or has_cur_meta:
             return False
         return True
 
@@ -198,11 +221,12 @@ class TradeEngine:
         if self.risk_gate is None:
             return
         try:
-            snap = self.risk_gate.status_snapshot()
+            snap = self.risk_gate.status_snapshot(rr_ratio=self.state.rr_ratio)
             self.state.set_risk_status(
                 locked=bool(snap["locked"]),
                 reason=str(snap["lock_reason"]),
                 summary=str(snap["summary"]),
+                confirm_pending=bool(snap.get("post_lock_confirm_pending", False)),
             )
         except Exception:
             pass
@@ -221,9 +245,12 @@ class TradeEngine:
         self, trade: Trade, observed_positions: list[dict[str, Any]]
     ) -> bool | None:
         """Verifies side, lot size, and entry price of an opened trade against Exness panel row."""
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
         readable = bool(getattr(self.terminal, "last_positions_readable", True))
         if not readable:
             err = str(getattr(self.terminal, "last_positions_error", None) or "panel unreadable")
+            if live_mode:
+                self.broker_unverified_halt = True
             self.journal.record("reconcile_unknown", side=trade.side, entry=trade.entry, detail=err)
             if self.learning_journal is not None and trade.learning_id:
                 self.learning_journal.mark_verification(
@@ -233,6 +260,8 @@ class TradeEngine:
             return None
 
         if not observed_positions:
+            if live_mode:
+                self.broker_unverified_halt = True
             note = "MISMATCH: opened order not visible in Exness positions panel"
             self.journal.record("reconcile_mismatch", side=trade.side, entry=trade.entry, volume=trade.volume, detail=note)
             if self.learning_journal is not None and trade.learning_id:
@@ -243,6 +272,7 @@ class TradeEngine:
 
         matched = False
         mismatch_reasons: list[str] = []
+        vol_tol = 0.002 if trade.volume < 0.01 else 0.005
         for pos in observed_positions:
             side_val = str(pos.get("side") or "").strip().lower()
             vol_val = pos.get("volume")
@@ -256,21 +286,29 @@ class TradeEngine:
                             break
                     except (TypeError, ValueError):
                         pass
-            side_ok = (not side_val) or (side_val == trade.side.lower())
-            vol_ok = (vol_val is None) or (abs(float(vol_val) - trade.volume) <= 0.005)
-            entry_ok = (entry_val is None) or (abs(float(entry_val) - trade.entry) <= 2.50)
+            if live_mode:
+                side_ok = bool(side_val) and (side_val == trade.side.lower())
+                vol_ok = (vol_val is not None) and (abs(float(vol_val) - trade.volume) <= vol_tol)
+                entry_ok = (entry_val is not None) and (abs(float(entry_val) - trade.entry) <= 2.50)
+            else:
+                side_ok = (not side_val) or (side_val == trade.side.lower())
+                vol_ok = (vol_val is None) or (abs(float(vol_val) - trade.volume) <= vol_tol)
+                entry_ok = (entry_val is None) or (abs(float(entry_val) - trade.entry) <= 2.50)
             if side_ok and vol_ok and entry_ok:
                 matched = True
                 break
             mismatch_reasons.append(f"side={side_val or '?'} vol={vol_val} entry={entry_val}")
 
         if matched:
+            self.broker_unverified_halt = False
             if self.learning_journal is not None and trade.learning_id:
                 self.learning_journal.mark_verification(
                     trade.learning_id, verified=True, note="verified_in_terminal", status="open"
                 )
             return True
 
+        if live_mode:
+            self.broker_unverified_halt = True
         note = f"MISMATCH vs Exness panel ({'; '.join(mismatch_reasons)})"
         self.journal.record(
             "reconcile_mismatch",
@@ -303,6 +341,14 @@ class TradeEngine:
         """4 steps mein trade kholta hai: Guards -> Volume -> Click -> Entry tasdeeq -> TP/SL."""
         with self._order_lock:
             live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+            if self.broker_unverified_halt:
+                self._fail(
+                    "Broker verification alert active - press Reset to resume.",
+                    "Broker verification failed earlier. Trading paused until Reset.",
+                    "broker_unverified",
+                    side=side,
+                )
+                return None
             if self.active_trade is not None:
                 self.journal.record("skip", reason="duplicate_active_trade", side=side)
                 return None
@@ -328,6 +374,15 @@ class TradeEngine:
 
             lots = self.state.current_lots()
             if self.risk_gate is not None:
+                resolved_lots = float(self.risk_gate.resolve_order_lots(lots))
+                if abs(resolved_lots - float(lots)) > 1e-6:
+                    self.journal.record(
+                        "post_lock_lot",
+                        requested_lots=lots,
+                        lots=resolved_lots,
+                        side=side,
+                    )
+                    lots = resolved_lots
                 bal = self.terminal.get_balance()
                 eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
                 verdict = self.risk_gate.evaluate_entry(
@@ -362,6 +417,7 @@ class TradeEngine:
                 )
                 return None
 
+            self._entry_baseline_count = len(live_positions)
             self._last_click_sig = sig
             self._last_click_mono = time.monotonic()
             try:
@@ -377,8 +433,12 @@ class TradeEngine:
                 )
                 return None
 
-            entry = self._wait_for_entry(side, timeout_s=5.0)
+            entry = self._wait_for_entry(side, timeout_s=self.entry_confirm_timeout_s)
             if entry is None:
+                try:
+                    self.terminal.screenshot("error_entry_unconfirmed.png")
+                except Exception:
+                    pass
                 self._fail(
                     "Entry price not confirmed - skipped without double click.",
                     "Trade entry was not confirmed. Stopping to prevent duplicate orders.",
@@ -446,7 +506,7 @@ class TradeEngine:
 
                 self.state.set_status("DANGER: Trade is open without TP/SL!", is_alert=True)
                 self.voice.say("Danger! Trade is open without TP and SL. Please close it manually.")
-                self.state.set_trade_info(f"DANGER {side.upper()} {lots:.2f} @ {entry:.2f} (No TP/SL)")
+                self.state.set_trade_info(f"DANGER {side.upper()} {format_lot(lots)} @ {entry:.2f} (No TP/SL)")
                 t_unprot = Trade(
                     side=side,
                     entry=entry,
@@ -502,7 +562,11 @@ class TradeEngine:
             )
             self.active_trade = trade
             verified = self._verify_opened_trade_in_panel(trade, self._last_entry_positions)
-            self.voice.say(f"{side} trade opened, {lots:.2f} lot. TP and SL attached.")
+            if self.risk_gate is not None:
+                self.risk_gate.consume_post_lock_small_lot()
+                self._sync_risk_state_to_panel()
+            lot_str = format_lot(lots)
+            self.voice.say(f"{side} trade opened, {lot_str} lot. TP and SL attached.")
             self.journal.record(
                 "open",
                 side=side,
@@ -515,9 +579,9 @@ class TradeEngine:
                 verified_in_terminal=verified,
             )
             if not self.state.is_alert:
-                self.state.set_status(f"Trade open: {side.upper()} {lots:.2f} @ {entry:.2f}")
+                self.state.set_status(f"Trade open: {side.upper()} {lot_str} @ {entry:.2f}")
             self.state.set_trade_info(
-                f"{side.upper()} {lots:.2f} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
+                f"{side.upper()} {lot_str} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
             )
             return trade
 
@@ -541,6 +605,12 @@ class TradeEngine:
         if self.risk_gate is not None:
             bal = self.terminal.get_balance()
             eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
+            is_be_close = bool(
+                trade.breakeven_on
+                and price is not None
+                and abs(float(price) - trade.entry) <= 0.35
+                and status != "closed-tp"
+            )
             self.risk_gate.record_closed_trade(
                 side=trade.side,
                 entry=trade.entry,
@@ -550,6 +620,7 @@ class TradeEngine:
                 explicit_pnl_usd=pnl_usd,
                 balance=bal,
                 equity=eq,
+                at_breakeven=is_be_close,
             )
             self._sync_risk_state_to_panel()
 
@@ -632,6 +703,8 @@ class TradeEngine:
             if not confirmed:
                 fail_state["count"] += 1
                 fail_state["last_fail"] = now_mono
+                if bool(getattr(self.terminal, "is_live_terminal", False)):
+                    self.broker_unverified_halt = True
                 self.journal.record(
                     "error",
                     reason=f"{kind}_sl_unconfirmed",
@@ -655,7 +728,7 @@ class TradeEngine:
                 trade.trailing_on = True
             fail_state["count"] = 0
             self.state.set_trade_info(
-                f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f} ({tag})"
+                f"{trade.side.upper()} {format_lot(trade.volume)} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f} ({tag})"
             )
             self.journal.record(
                 kind,
@@ -683,42 +756,48 @@ class TradeEngine:
         current_positions: list[dict[str, Any]] | None = None,
     ) -> None:
         pct = profit_pct_of_target(trade.side, trade.entry, trade.tp, price)
+        candidates: list[float] = []
+        be_active = self.breakeven_trigger_pct > 0 and pct >= self.breakeven_trigger_pct
+        trail_active = self.trailing_trigger_pct > 0 and self.trailing_lock_pct > 0 and pct >= self.trailing_trigger_pct
 
-        # 50%+ TP -> Trailing Profit Lock (always prioritized over breakeven)
-        if pct >= self.trailing_trigger_pct:
+        if be_active:
+            be_offset = max(0.0, self.breakeven_offset)
+            if trade.side == "buy":
+                be_price = round(max(trade.entry, trade.entry + be_offset), 2)
+            else:
+                be_price = round(min(trade.entry, trade.entry - be_offset), 2)
+            candidates.append(be_price)
+
+        if trail_active:
             lock_price = trailing_lock_price(trade.side, trade.entry, trade.tp, self.trailing_lock_pct)
+            if trade.side == "buy":
+                lock_price = round(max(trade.entry, lock_price), 2)
+            else:
+                lock_price = round(min(trade.entry, lock_price), 2)
+            candidates.append(lock_price)
+
+        if not candidates:
+            return
+
+        effective_sl = max(candidates) if trade.side == "buy" else min(candidates)
+        if trail_active:
             self._apply_sl_with_confirm(
                 trade,
-                lock_price,
+                effective_sl,
                 price,
                 fail_state,
                 kind="trail",
                 tag="Trail",
-                success_voice="Trailing activated. Thirty percent profit locked.",
+                success_voice="Trailing activated. Profit protected above cost-to-cost breakeven.",
                 log_label="Trailing",
                 current_positions=current_positions,
             )
             return
 
-        # Strict TP/SL fidelity: only the pre-approved 50-60% trailing rule moves SL automatically;
-        # premature 25% breakeven pulls are skipped so attached SL is not moved closer unexpectedly.
-        if self.tpsl_fidelity == "strict":
-            return
-
-        # 25%..49% TP -> Cost-to-Cost Breakeven SL protection
-        if (
-            not trade.breakeven_on
-            and not trade.trailing_on
-            and self.breakeven_trigger_pct > 0
-            and pct >= self.breakeven_trigger_pct
-        ):
-            be_price = round(
-                trade.entry + self.breakeven_offset if trade.side == "buy" else trade.entry - self.breakeven_offset,
-                2,
-            )
+        if not trade.breakeven_on and not trade.trailing_on:
             self._apply_sl_with_confirm(
                 trade,
-                be_price,
+                effective_sl,
                 price,
                 fail_state,
                 kind="breakeven",
@@ -942,7 +1021,7 @@ class TradeEngine:
                             is_alert=False,
                         )
                         self.state.set_trade_info(
-                            f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
+                            f"{trade.side.upper()} {format_lot(trade.volume)} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
                         )
                         self.voice.say("TP and SL attached.")
                     except (TerminalError, ControlNotFoundError):
@@ -1086,12 +1165,17 @@ class TradeEngine:
         return True
 
     def balance_below_point(self) -> bool:
-        """Checks whether balance is at or below configured balance_point."""
-        bp = self.config.get("risk", {}).get("balance_point")
+        """Checks whether balance is at or below balance_point (fail-safe True if unreadable)."""
+        rcfg = self.config.get("risk", {})
+        bp = rcfg.get("balance_point")
+        if bp is None and isinstance(rcfg.get("post_loss"), dict):
+            bp = rcfg["post_loss"].get("balance_point")
         if bp is None:
             return False
         bal = self.terminal.get_balance()
         if bal is None:
-            print("[Balance check] Could not read balance - skipping check.")
-            return False
+            msg = "Balance read failed - FAIL-SAFE WAIT (balance check active)."
+            print(f"[Balance check] {msg}")
+            self.state.set_status(msg, is_alert=True)
+            return True
         return float(bal) <= float(bp)

@@ -20,19 +20,21 @@ trading:
   poll_seconds: 2              # open trade ki check ka waqfa
   reconcile_interval_seconds: 60 # har 60s Exness panel se open trades match kare
   account_check_interval_seconds: 300 # har 5 min terminal account number verify kare
+  entry_confirm_timeout_seconds: 10.0 # Lesson 1 entry tasdeeq wait (10 seconds + baseline)
   max_spread: 0.60             # skip entry if broker bid/ask spread exceeds 0.60 Gold units
 
-  # TP / SL ki fallback doori - price units mein (Gold).
+  # TP / SL ki fallback doori & user custom Risk:Reward ratio (default 1:3)
   tp_distance: 5.0
   sl_distance: 3.0
-  tpsl_fidelity: "strict"      # strict (kabhi off na karein): diya gaya TP/SL cut/change/early-close NAHI hoga
+  rr_ratio: 3.0                # 1:3 target (SL x 3.0, panel se 1.0..10.0 custom)
+  tpsl_fidelity: "strict"      # strict (kabhi off na karein): diya gaya TP/SL cut/change NAHI hoga
 
-  # Trailing / BE verified rule:
-  # - Pre-strict live logs (2026-11-30 to 2026-12-01, trades_log.jsonl) show 25% BE (entry +/- 0.25).
-  # - Current code (with tpsl_fidelity: "strict" above) skips premature 25% BE in trade_engine.py
-  #   and ONLY moves SL automatically at trailing_trigger_pct: 0.50 (50% target -> locks 30%).
-  breakeven_trigger_pct: 0.25
-  breakeven_offset: 0.25
+  # BE + Trailing verified rule:
+  # - 50% target par Cost-to-Cost BE (SL = entry price, spread adjust karke, no fixed 0.25 offset).
+  # - 50%+ par Trailing Profit Lock (30% profit lock); SL kabhi peeche nahi jata = max(BE, Trailing).
+  # - Pre-strict logs (2026-11-30 to 2026-12-01, trades_log.jsonl) mein historical 25% BE entries mojood hain.
+  breakeven_trigger_pct: 0.50
+  breakeven_offset: 0.0
   trailing_trigger_pct: 0.50   # plan: 50-60%
   trailing_lock_pct: 0.30
 
@@ -47,7 +49,7 @@ strategy:
   sl_wick_buffer: 0.30         # SL offset beyond sweep/reaction extreme wick
   min_sl_distance: 1.00        # minimum SL distance
   max_sl_distance: 5.00        # max $4-$5 risk ceiling on 0.01 lot
-  rr_ratio: 5.0                # 1:5 asymmetric Risk:Reward TP
+  rr_ratio: 3.0                # 1:3 Risk:Reward TP (mirrors trading.rr_ratio)
   swift_exit_candles: 3        # swift profit exit after 2-3 momentum candles (0 = off)
   min_tp_distance: 0.50        # minimum distance from entry to TP
   vwam_patterns: true          # V/A single-sweep & W/M double-sweep stop-hunt patterns
@@ -71,19 +73,29 @@ risk:
     Normal: 0.01
     Medium: 0.02
     High: 0.03                 # Normal ka 3 guna
-    Low: 0.01                  # TBD - Low ka lot abhi tay nahi;
-                               # panel par "TBD" likha hai.
+    Low: 0.005                 # safe half-size default (Normal 0.01 se aadha; user customizable)
 
-  # Loss ke baad ka rule - USER BATAYEGA. Abhi khaali hai.
+  # Loss ke baad ka rule - koi martingale nahi (live-safe default 'none')
   post_loss_action: "none"     # koi martingale NAHI
   balance_point: null          # null = abhi tay nahi
+  post_loss:
+    action: "none"             # future post-loss hook ('none' = safe live default)
+    balance_point: null        # optional USD floor after loss (null = unset)
 
   # Safety Risk Gate limits (configurable yahan aur Panel "Risk" dialog se; Reset manual hai)
   daily_loss_limit_pct: 3.0        # equity ka 3% (e.g. $466.96 par ~$14.01); 0 = off
   equity_drawdown_lock_pct: 5.0    # peak equity se 5% drawdown par lock; 0 = off
   daily_reset_timezone: "Asia/Karachi"
   daily_reset_hour: 0              # Pakistan time daily counter reset (locked state manual Reset se khulega)
-  max_consecutive_losses: 0        # 0 = off; lagatar losses par lock
+  max_consecutive_losses: 3        # default 3 lagatar losses par lock (0 = off)
+  consecutive_losses:
+    max_losses: 3                  # custom count (default 3, 0 = OFF)
+    count_mode: "realized_loss_reset_on_win_ignore_be" # realized losses only; win=0; BE ignored
+    lock_duration: "day"           # "day" (Karachi midnight) | "cooldown" (minutes) | "manual"
+    cooldown_minutes: 60           # fixed cooldown minutes when lock_duration == "cooldown"
+    lock_reset_mode: "manual"      # "manual" (Reset button only) | "auto"
+    post_lock_mode: "small_lot"    # "normal" | "small_lot" | "confirm"
+    post_lock_first_trade_lot: 0.005 # first trade after lock opens uses small lot (default Low 0.005)
   max_open_positions: 1            # ek waqt mein max open positions (default 1)
   max_total_exposure_lots: 0.05    # total open exposure limit (lots); 0 = off
   commission_per_lot: 0.0          # optional USD round-trip commission per lot
@@ -172,7 +184,7 @@ ai:
   consult_cooldown_seconds: 15 # allow Qamar AI to re-evaluate fast market changes every 15s
   min_rr: 2.0                  # minimum Risk:Reward required for AI trades
   timeout_seconds: 10
-  fail_open: true              # if key missing or offline, keep running rule strategy safely
+  fail_open: false             # live default: false (AI offline/key missing -> WAIT safely; demo par true kar sakte ho)
   key_file: "ai_key.txt"       # private local key file (never share/commit)
 
 safety:

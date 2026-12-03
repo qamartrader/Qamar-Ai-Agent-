@@ -23,12 +23,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "poll_seconds": 2,
         "reconcile_interval_seconds": 60,
         "account_check_interval_seconds": 300,
+        "entry_confirm_timeout_seconds": 10.0,
         "max_spread": 0.60,
         "tp_distance": 5.0,
         "sl_distance": 3.0,
+        "rr_ratio": 3.0,
         "tpsl_fidelity": "strict",
-        "breakeven_trigger_pct": 0.25,
-        "breakeven_offset": 0.25,
+        "breakeven_trigger_pct": 0.50,
+        "breakeven_offset": 0.0,
         "trailing_trigger_pct": 0.50,
         "trailing_lock_pct": 0.30,
     },
@@ -43,7 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sl_wick_buffer": 0.30,
         "min_sl_distance": 1.00,
         "max_sl_distance": 5.00,
-        "rr_ratio": 5.0,
+        "rr_ratio": 3.0,
         "swift_exit_candles": 3,
         "min_tp_distance": 0.50,
         "vwam_patterns": True,
@@ -67,15 +69,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "Normal": 0.01,
             "Medium": 0.02,
             "High": 0.03,
-            "Low": 0.01,
+            "Low": 0.005,
         },
         "post_loss_action": "none",
         "balance_point": None,
+        "post_loss": {
+            "action": "none",
+            "balance_point": None,
+        },
         "daily_loss_limit_pct": 3.0,
         "equity_drawdown_lock_pct": 5.0,
         "daily_reset_timezone": "Asia/Karachi",
         "daily_reset_hour": 0,
-        "max_consecutive_losses": 0,
+        "max_consecutive_losses": 3,
+        "consecutive_losses": {
+            "max_losses": 3,
+            "count_mode": "realized_loss_reset_on_win_ignore_be",
+            "lock_duration": "day",
+            "cooldown_minutes": 60,
+            "lock_reset_mode": "manual",
+            "post_lock_mode": "small_lot",
+            "post_lock_first_trade_lot": 0.005,
+        },
         "max_open_positions": 1,
         "max_total_exposure_lots": 0.05,
         "commission_per_lot": 0.0,
@@ -164,7 +179,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consult_cooldown_seconds": 15,
         "min_rr": 2.0,
         "timeout_seconds": 10,
-        "fail_open": True,
+        "fail_open": False,
         "key_file": "ai_key.txt",
         "api_key": "",
     },
@@ -246,8 +261,26 @@ def _validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("Config error: strategy.crowd_sl_buffer must be greater than 0.")
     if float(strat.get("max_sl_distance", 5.0)) <= 0:
         raise ValueError("Config error: strategy.max_sl_distance must be greater than 0.")
-    if float(strat.get("rr_ratio", 5.0)) <= 0:
-        raise ValueError("Config error: strategy.rr_ratio must be greater than 0.")
+    tr_rr = float(trading.get("rr_ratio", strat.get("rr_ratio", 3.0)))
+    st_rr = float(strat.get("rr_ratio", tr_rr))
+    for rr_val, field_nm in ((tr_rr, "trading.rr_ratio"), (st_rr, "strategy.rr_ratio")):
+        if not (1.0 <= rr_val <= 10.0):
+            raise ValueError(f"Config error: {field_nm} must be between 1.0 and 10.0.")
+
+    cl_cfg = risk_cfg.get("consecutive_losses", {})
+    if isinstance(cl_cfg, dict):
+        if int(cl_cfg.get("max_losses", risk_cfg.get("max_consecutive_losses", 3))) < 0:
+            raise ValueError("Config error: risk.consecutive_losses.max_losses cannot be negative.")
+        if int(cl_cfg.get("cooldown_minutes", 60)) < 1:
+            raise ValueError("Config error: risk.consecutive_losses.cooldown_minutes must be at least 1.")
+        if str(cl_cfg.get("lock_duration", "day")).strip().lower() not in ("day", "cooldown", "manual"):
+            raise ValueError("Config error: risk.consecutive_losses.lock_duration must be 'day', 'cooldown', or 'manual'.")
+        if str(cl_cfg.get("lock_reset_mode", "manual")).strip().lower() not in ("manual", "auto"):
+            raise ValueError("Config error: risk.consecutive_losses.lock_reset_mode must be 'manual' or 'auto'.")
+        if str(cl_cfg.get("post_lock_mode", "small_lot")).strip().lower() not in ("normal", "small_lot", "confirm"):
+            raise ValueError("Config error: risk.consecutive_losses.post_lock_mode must be 'normal', 'small_lot', or 'confirm'.")
+        if float(cl_cfg.get("post_lock_first_trade_lot", 0.005)) <= 0:
+            raise ValueError("Config error: risk.consecutive_losses.post_lock_first_trade_lot must be greater than 0.")
     if float(strat.get("min_swing_size", 1.0)) <= 0:
         raise ValueError("Config error: strategy.min_swing_size must be greater than 0.")
     if float(strat.get("max_spatial_gap", 0.35)) < 0:
@@ -290,6 +323,81 @@ def _validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("Config error: trading.tpsl_fidelity must stay 'strict' (never turn off TP/SL fidelity).")
 
 
+def _sync_aliases(loaded: dict[str, Any], merged: dict[str, Any]) -> None:
+    """Keeps mirrored config sections (rr_ratio, lots.Low, post_loss, consecutive_losses) consistent."""
+    rcfg = merged.setdefault("risk", {})
+    lots = rcfg.setdefault("lots", {})
+    if isinstance(lots, dict) and "low" in lots:
+        lots["Low"] = float(lots.pop("low"))
+
+    raw_tr = loaded.get("trading", {}) if isinstance(loaded.get("trading"), dict) else {}
+    raw_st = loaded.get("strategy", {}) if isinstance(loaded.get("strategy"), dict) else {}
+    if "rr_ratio" in raw_tr and "rr_ratio" not in raw_st:
+        merged["strategy"]["rr_ratio"] = float(raw_tr["rr_ratio"])
+    elif "rr_ratio" in raw_st and "rr_ratio" not in raw_tr:
+        merged["trading"]["rr_ratio"] = float(raw_st["rr_ratio"])
+
+    raw_rk = loaded.get("risk", {}) if isinstance(loaded.get("risk"), dict) else {}
+    raw_pl = raw_rk.get("post_loss", {}) if isinstance(raw_rk.get("post_loss"), dict) else {}
+    pl = rcfg.setdefault("post_loss", {"action": "none", "balance_point": None})
+    if "action" in raw_pl and "post_loss_action" not in raw_rk:
+        rcfg["post_loss_action"] = pl["action"]
+    elif "post_loss_action" in raw_rk and "action" not in raw_pl:
+        pl["action"] = rcfg["post_loss_action"]
+    if "balance_point" in raw_pl and "balance_point" not in raw_rk:
+        rcfg["balance_point"] = pl["balance_point"]
+    elif "balance_point" in raw_rk and "balance_point" not in raw_pl:
+        pl["balance_point"] = rcfg["balance_point"]
+
+    raw_cl = raw_rk.get("consecutive_losses", {}) if isinstance(raw_rk.get("consecutive_losses"), dict) else {}
+    cl = rcfg.setdefault("consecutive_losses", {})
+    if "max_losses" in raw_cl and "max_consecutive_losses" not in raw_rk:
+        rcfg["max_consecutive_losses"] = int(cl["max_losses"])
+    elif "max_consecutive_losses" in raw_rk and "max_losses" not in raw_cl:
+        cl["max_losses"] = int(rcfg["max_consecutive_losses"])
+
+
+def audit_partial_config(raw_loaded: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """
+    Compares parsed YAML against expected sections & critical safety keys.
+    Returns (warnings, critical_missing).
+    """
+    warnings: list[str] = []
+    critical_missing: list[str] = []
+
+    critical_paths: tuple[tuple[str, ...], ...] = (
+        ("risk",),
+        ("risk", "lots"),
+        ("risk", "lots", "Normal"),
+        ("risk", "lots", "Medium"),
+        ("risk", "lots", "High"),
+        ("risk", "daily_loss_limit_pct"),
+        ("risk", "equity_drawdown_lock_pct"),
+        ("news_filter",),
+        ("news_filter", "minutes_before"),
+        ("news_filter", "minutes_after"),
+        ("news_filter", "currencies"),
+        ("news_filter", "impact"),
+    )
+    for path in critical_paths:
+        cur: Any = raw_loaded
+        ok = True
+        for part in path:
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                ok = False
+                break
+        if not ok:
+            critical_missing.append(".".join(path))
+
+    for sec in ("terminal", "trading", "strategy", "risk", "news_filter", "voice", "tts", "ai", "safety"):
+        if sec not in raw_loaded:
+            warnings.append(f"Missing top-level config section '{sec}' (default applied)")
+
+    return warnings, critical_missing
+
+
 def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
     """Reads YAML config, merges defaults, and validates values."""
     cfg_path = Path(path)
@@ -307,45 +415,72 @@ def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise ValueError(f"Config YAML must be a mapping (dict): {cfg_path}")
 
+    warnings, critical_missing = audit_partial_config(loaded)
     merged = _merge(DEFAULT_CONFIG, loaded)
+    _sync_aliases(loaded, merged)
     _validate_config(merged)
+    safety = merged.setdefault("safety", {})
+    safety["config_warnings"] = warnings
+    safety["critical_missing_config"] = critical_missing
+    for w in warnings:
+        print(f"[Config warning] {w}")
     return merged
 
 
 def load_config_safe(path: str | Path = "config.yaml") -> tuple[dict[str, Any], str | None]:
     """
-    Fail-safe config loader: if YAML is missing or invalid, returns safe defaults
-    (lot=0.01, auto_start=False, trading paused) and the error string instead of running half-parsed config.
+    Fail-safe config loader: if YAML is missing/invalid OR critical keys (lots, risk limits,
+    news window) are missing, pauses trading safely on default 0.01 lot & logs warnings.
     """
     try:
-        return load_config(path), None
+        cfg = load_config(path)
+        crit = list(cfg.get("safety", {}).get("critical_missing_config", []))
+        if crit:
+            cfg["trading"]["auto_start"] = False
+            cfg.setdefault("safety", {})["config_error_paused"] = True
+            return cfg, f"Missing critical config keys: {', '.join(crit)}"
+        return cfg, None
     except Exception as exc:
         safe = deepcopy(DEFAULT_CONFIG)
         safe["risk"]["level"] = "Normal"
         safe["risk"]["lots"]["Normal"] = 0.01
         safe["trading"]["auto_start"] = False
         safe.setdefault("safety", {})["config_error_paused"] = True
+        safe["safety"]["config_warnings"] = [f"Config load exception: {exc}"]
         return safe, f"{type(exc).__name__}: {exc}"
 
 
-def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:
-    """Updates configurable risk values inside config.yaml while preserving comments."""
+def save_config_section(
+    path: str | Path,
+    section: str,
+    updates: dict[str, Any],
+    *,
+    subsection: str | None = None,
+) -> None:
+    """Updates configurable YAML keys inside section (or section.subsection) while preserving comments."""
     import re
 
     cfg_path = Path(path)
-    if not cfg_path.exists():
+    if not cfg_path.exists() or not updates:
         return
     raw_lines = cfg_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    in_risk = False
-    risk_end_idx = len(raw_lines)
-    updated_keys: set[str] = set()
+    eol = "\r\n" if (raw_lines and raw_lines[0].endswith("\r\n")) else "\n"
 
     def _fmt_val(val: Any) -> str:
+        if val is None:
+            return "null"
         if isinstance(val, bool):
             return "true" if val else "false"
         if isinstance(val, str):
             return f'"{val}"'
         return str(val)
+
+    in_sec = False
+    sec_indent = -1
+    in_sub = subsection is None
+    sub_indent = -1
+    insert_idx = len(raw_lines)
+    updated_keys: set[str] = set()
 
     for idx, line in enumerate(raw_lines):
         stripped = line.strip()
@@ -353,25 +488,72 @@ def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:
             continue
         indent = len(line) - len(line.lstrip(" "))
         if indent == 0 and stripped.endswith(":"):
-            if stripped == "risk:":
-                in_risk = True
+            if stripped == f"{section}:":
+                in_sec = True
+                sec_indent = 0
+                insert_idx = idx + 1
                 continue
-            if in_risk:
-                risk_end_idx = idx
+            if in_sec:
+                insert_idx = idx
                 break
-        elif in_risk:
-            m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
-            if m and m.group(2) in updates:
-                k = m.group(2)
-                updated_keys.add(k)
-                eol = "\r\n" if line.endswith("\r\n") else "\n"
-                comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
-                raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{eol}"
+            continue
+
+        if not in_sec:
+            continue
+
+        if subsection is None:
+            insert_idx = idx + 1
+            if indent == 2:
+                m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
+                if m and m.group(2) in updates and not stripped.endswith(":"):
+                    k = m.group(2)
+                    updated_keys.add(k)
+                    line_eol = "\r\n" if line.endswith("\r\n") else "\n"
+                    comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
+                    raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
+        else:
+            if stripped == f"{subsection}:" and indent > sec_indent:
+                in_sub = True
+                sub_indent = indent
+                insert_idx = idx + 1
+                continue
+            if in_sub and sub_indent >= 0:
+                if indent <= sub_indent:
+                    insert_idx = idx
+                    break
+                insert_idx = idx + 1
+                m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
+                if m and m.group(2) in updates:
+                    k = m.group(2)
+                    updated_keys.add(k)
+                    line_eol = "\r\n" if line.endswith("\r\n") else "\n"
+                    comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
+                    raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
 
     missing = [(k, v) for k, v in updates.items() if k not in updated_keys]
-    if missing:
-        eol = "\r\n" if (raw_lines and raw_lines[0].endswith("\r\n")) else "\n"
-        insert_lines = [f"  {k}: {_fmt_val(v)}{eol}" for k, v in missing]
-        raw_lines[risk_end_idx:risk_end_idx] = insert_lines
+    if missing and in_sec:
+        key_indent = "    " if subsection is not None else "  "
+        if subsection is not None and sub_indent < 0:
+            raw_lines[insert_idx:insert_idx] = [f"  {subsection}:{eol}"] + [
+                f"{key_indent}{k}: {_fmt_val(v)}{eol}" for k, v in missing
+            ]
+        else:
+            raw_lines[insert_idx:insert_idx] = [f"{key_indent}{k}: {_fmt_val(v)}{eol}" for k, v in missing]
 
     cfg_path.write_text("".join(raw_lines), encoding="utf-8")
+
+
+def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:
+    """Updates flat and nested risk settings + rr_ratio inside config.yaml while preserving comments."""
+    nested_cl = updates.get("consecutive_losses")
+    flat_risk = {k: v for k, v in updates.items() if k not in ("consecutive_losses", "rr_ratio")}
+    if isinstance(nested_cl, dict) and "max_losses" in nested_cl:
+        flat_risk["max_consecutive_losses"] = int(nested_cl["max_losses"])
+    if flat_risk:
+        save_config_section(path, "risk", flat_risk)
+    if isinstance(nested_cl, dict) and nested_cl:
+        save_config_section(path, "risk", nested_cl, subsection="consecutive_losses")
+    if "rr_ratio" in updates:
+        rr = float(updates["rr_ratio"])
+        save_config_section(path, "trading", {"rr_ratio": rr})
+        save_config_section(path, "strategy", {"rr_ratio": rr})

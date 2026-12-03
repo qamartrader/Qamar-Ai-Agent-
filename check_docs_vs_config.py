@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from config_loader import load_config
+from state import format_lot
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -47,20 +48,26 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
     tts = cfg.get("tts", {})
     voice = cfg.get("voice", {})
     strat = cfg.get("strategy", {})
+    ai_cfg = cfg.get("ai", {})
 
-    # 1) Strategy & max_spread
+    # 1) Strategy & max_spread & TP/SL custom R:R ratio
     strat_name = str(strat.get("name", "liquidity_trap"))
     max_spread = f"{float(trading.get('max_spread', 0.60)):.2f}"
-    # 2) TP/SL fidelity + trailing 50% -> 30% + historical pre-strict 25% BE
+    rr_val = float(trading.get("rr_ratio", strat.get("rr_ratio", 3.0)))
+    rr_tokens = (f"1:{rr_val:g}", f"1:{rr_val:.1f}", f"{rr_val:.1f}")
+    # 2) TP/SL fidelity + 50% cost-to-cost BE (SL = entry) + trailing 50% -> 30%
     fidelity = str(trading.get("tpsl_fidelity", "strict")).lower()
     trail_trig = _pct_tokens(float(trading.get("trailing_trigger_pct", 0.50)))
     trail_lock = _pct_tokens(float(trading.get("trailing_lock_pct", 0.30)))
-    be_trig = _pct_tokens(float(trading.get("breakeven_trigger_pct", 0.25)))
-    # 3) Risk gate & lots
+    be_trig = _pct_tokens(float(trading.get("breakeven_trigger_pct", 0.50)))
+    # 3) Risk gate, custom consecutive losses & lots
     dl_pct = float(risk.get("daily_loss_limit_pct", 3.0))
     dd_pct = float(risk.get("equity_drawdown_lock_pct", 5.0))
+    cl_cfg = risk.get("consecutive_losses", {}) if isinstance(risk.get("consecutive_losses"), dict) else {}
+    max_cl = int(cl_cfg.get("max_losses", risk.get("max_consecutive_losses", 3)))
     dl_tokens = (f"{dl_pct:.1f}%", f"{int(round(dl_pct))}%")
     dd_tokens = (f"{dd_pct:.1f}%", f"{int(round(dd_pct))}%")
+    ai_fail_open = bool(ai_cfg.get("fail_open", False))
     # 4) News window + fail_closed
     mb = str(int(nf.get("minutes_before", 15)))
     ma = str(int(nf.get("minutes_after", 30)))
@@ -74,9 +81,18 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
     for doc_name, txt in docs.items():
         low = txt.lower()
         for level in ("Normal", "Medium", "High", "Low"):
-            lot_str = f"{float(lots.get(level, 0.01)):.2f}"
+            lot_str = format_lot(float(lots.get(level, 0.01)))
             if level.lower() not in low or lot_str not in txt:
                 errors.append(f"{doc_name}: missing or mismatched risk lot for {level} ({lot_str})")
+
+        if not _contains_any(txt, rr_tokens):
+            errors.append(f"{doc_name}: missing or mismatched rr_ratio ({rr_tokens[0]})")
+        if not ai_fail_open and re.search(r"fail_open\s*:\s*true", low):
+            errors.append(f"{doc_name}: stale 'fail_open: true' contradicts config.yaml (ai.fail_open: false)")
+        if not ai_fail_open and "fail_open: false" not in low:
+            errors.append(f"{doc_name}: missing 'fail_open: false' for live AI fail-safe")
+        if str(max_cl) not in txt:
+            errors.append(f"{doc_name}: missing max_consecutive_losses default ({max_cl})")
 
         if strat_name not in low:
             errors.append(f"{doc_name}: missing active strategy '{strat_name}'")

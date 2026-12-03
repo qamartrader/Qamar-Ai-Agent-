@@ -2446,6 +2446,22 @@ class LiveVoiceEngine:
                         self._emit_and_speak_chat_reply("Theek hai, dobara saaf lafzon mein bol dein.", source=source)
                         return True
 
+                rg = getattr(self.trade_engine, "risk_gate", None)
+                if rg is not None and getattr(rg, "post_lock_confirm_pending", False):
+                    low_pl = re.sub(r"[^\w\s\u0600-\u06FF]", " ", clean.lower()).strip()
+                    pl_aff = {"haan", "han", "ji", "jee", "yes", "ok", "okay", "confirm", "allow", "ہاں", "جی"}
+                    pl_toks = low_pl.split()
+                    if pl_toks and (pl_toks[0] in pl_aff or low_pl in pl_aff):
+                        rg.confirm_post_lock_trade()
+                        sync_fn = getattr(self.trade_engine, "_sync_risk_state_to_panel", None)
+                        if callable(sync_fn):
+                            sync_fn()
+                        self._emit_and_speak_chat_reply(
+                            "Post-lock confirmation mil gayi! Ab agli trade rules ke mutabiq khul sakti hai.",
+                            source=source,
+                        )
+                        return True
+
                 if self.advisor.pending_advice is not None and self.trade_engine is not None:
                     snap = self._snapshot()
                     reply = self.advisor.execute_confirmed_advice(

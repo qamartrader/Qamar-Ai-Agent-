@@ -29,6 +29,7 @@ from strategy import (
 )
 from terminal import ControlNotFoundError, ExnessTerminal, TerminalError
 from trade_engine import TradeEngine
+from user_settings import get_user_rr_ratio, set_user_rr_ratio
 from voice import Voice
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -134,10 +135,16 @@ class Agent:
         config_path: str | Path = PROJECT_ROOT / "config.yaml",
         *,
         cache_path: str | Path | None = None,
+        user_settings_path: str | Path | None = None,
     ) -> None:
         self._config_path = Path(config_path)
+        self._user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
         self.config, self._config_error = load_config_safe(self._config_path)
+        user_rr = get_user_rr_ratio(self.config, settings_path=self._user_settings_path)
+        self.config.setdefault("trading", {})["rr_ratio"] = user_rr
+        self.config.setdefault("strategy", {})["rr_ratio"] = user_rr
         self.state = AgentState(self.config)
+        self.state.set_rr_ratio(user_rr)
         self.voice = Voice(self.config, self.state)
         self.journal = Journal(PROJECT_ROOT / "trades_log.jsonl")
         self.learning_journal = LearningJournal(PROJECT_ROOT)
@@ -145,6 +152,7 @@ class Agent:
         self.ai = AIAdvisor(self.config, project_root=PROJECT_ROOT)
         self.terminal = ExnessTerminal(self.config)
         self.strategy = build_strategy(self.config, cache_path=cache_path)
+        self.strategy.rr_ratio = user_rr
         self.risk_gate = RiskGate(self.config, project_root=PROJECT_ROOT)
         self.decision_ctrl = DecisionController(self.config, self.risk_gate, self.journal)
         self._last_spread: float | None = None
@@ -184,11 +192,18 @@ class Agent:
         self._last_positions: list[dict[str, Any]] = []
         self._last_candle_count: int = len(self.strategy.builder.candles)
         self._sync_risk_state()
+        cfg_warnings = list(self.config.get("safety", {}).get("config_warnings", []) or [])
         if self._config_error:
             self.state.set_status(
                 f"CONFIG ERROR (paused, safe 0.01 defaults): {self._config_error}",
                 is_alert=True,
             )
+        elif cfg_warnings:
+            self.state.set_status(
+                f"Ready (config notice: {cfg_warnings[0]})",
+                is_alert=False,
+            )
+            self.journal.record("config_warning", warnings=cfg_warnings)
         if hasattr(self.voice, "set_state_provider"):
             self.voice.set_state_provider(self._build_voice_state)
         if hasattr(self.voice, "set_trade_engine"):
@@ -341,11 +356,12 @@ class Agent:
         return self._active_account_id
 
     def _sync_risk_state(self) -> dict[str, Any]:
-        snap = self.risk_gate.status_snapshot()
+        snap = self.risk_gate.status_snapshot(rr_ratio=self.state.rr_ratio)
         self.state.set_risk_status(
             locked=bool(snap["locked"]),
             reason=str(snap["lock_reason"]),
             summary=str(snap["summary"]),
+            confirm_pending=bool(snap.get("post_lock_confirm_pending", False)),
         )
         return snap
 
@@ -367,20 +383,65 @@ class Agent:
         """Manual Reset callback from panel button (only way to clear a safety lock)."""
         bal, eq = self._safe_terminal_account()
         self.risk_gate.manual_reset(current_equity=eq, current_balance=bal)
+        self.engine.broker_unverified_halt = False
         self._risk_lock_announced = False
         self._sync_risk_state()
         self.journal.record("risk_reset", equity=eq, balance=bal)
         strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
-        if self.state.running:
+        if self.risk_gate.post_lock_confirm_pending:
+            self.state.set_status(
+                "Risk lock reset - click Confirm or say 'haan' for first post-lock trade",
+                is_alert=False,
+            )
+        elif self.state.running:
             self.state.set_status(f"Risk reset - running {strat_name} (XAU/USD)", is_alert=False)
         else:
             self.state.set_status("Risk lock reset manually - Press START", is_alert=False)
         self.voice.say("Risk limit reset manually.")
 
+    def on_post_lock_confirm(self) -> None:
+        """Confirms the first post-lock trade (button Confirm or voice/chat 'haan')."""
+        self.risk_gate.confirm_post_lock_trade()
+        self._sync_risk_state()
+        self.journal.record("post_lock_confirmed", source="user")
+        strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
+        if self.state.running:
+            self.state.set_status(f"Post-lock confirmed - running {strat_name} (XAU/USD)", is_alert=False)
+        else:
+            self.state.set_status("Post-lock trade confirmed - ready", is_alert=False)
+        self.voice.say("Post-lock trade confirmed.")
+
+    def _handle_panel_chat_send(self, text: str) -> Any:
+        clean = str(text or "").strip().lower()
+        if clean in {"haan", "han", "yes", "ok", "okay", "confirm", "allow", "ji", "jee"}:
+            if self.risk_gate.post_lock_confirm_pending:
+                self.on_post_lock_confirm()
+        fn = getattr(self.voice, "submit_typed_message", None)
+        if callable(fn):
+            return fn(text)
+        return False
+
     def on_risk_limits_save(self, updates: dict[str, Any]) -> None:
-        """Updates configurable risk limits live and persists them to config.yaml."""
-        self.config.setdefault("risk", {}).update(updates)
-        self.risk_gate.update_limits(**updates)
+        """Updates configurable risk limits & custom TP/SL ratio live and persists them."""
+        clean_updates = dict(updates)
+        if "rr_ratio" in clean_updates:
+            ratio = float(clean_updates.pop("rr_ratio"))
+            if ratio < 1.0 or ratio > 10.0:
+                raise ValueError("rr_ratio must be between 1.0 and 10.0")
+            self.config.setdefault("trading", {})["rr_ratio"] = ratio
+            self.config.setdefault("strategy", {})["rr_ratio"] = ratio
+            self.strategy.rr_ratio = ratio
+            self.state.set_rr_ratio(ratio)
+            set_user_rr_ratio(ratio, settings_path=self._user_settings_path)
+
+        rc = self.config.setdefault("risk", {})
+        for k, v in clean_updates.items():
+            if k == "consecutive_losses" and isinstance(v, dict):
+                rc.setdefault("consecutive_losses", {}).update(v)
+            else:
+                rc[k] = v
+
+        self.risk_gate.update_limits(**clean_updates)
         self._sync_risk_state()
         try:
             save_risk_settings(self._config_path, updates)
@@ -477,14 +538,16 @@ class Agent:
             on_kill=self.on_kill,
             news_filter=self.news,
             auto_start=auto_start,
-            on_chat_send=getattr(self.voice, "submit_typed_message", None),
+            on_chat_send=self._handle_panel_chat_send,
             on_mic_change=getattr(self.voice, "set_mic_enabled", None),
             on_voice_toggle=getattr(self.voice, "set_voice_enabled", None),
             on_ptt_start=getattr(self.voice, "start_push_to_talk", None),
             on_ptt_stop=getattr(self.voice, "stop_push_to_talk", None),
             get_chat_history=getattr(self.voice, "get_chat_history", None),
+            user_settings_path=self._user_settings_path,
             on_risk_reset=self.on_risk_reset,
             on_risk_limits_save=self.on_risk_limits_save,
+            on_post_lock_confirm=self.on_post_lock_confirm,
         )
         self._panel = panel
         if hasattr(self.voice, "add_chat_listener"):
@@ -744,6 +807,15 @@ class Agent:
                     continue
                 self._open_pos_announced = False
 
+                if self.engine.broker_unverified_halt:
+                    msg = "Broker verification alert active - press Reset to resume"
+                    self.state.set_status(msg, is_alert=True)
+                    if not self._risk_lock_announced:
+                        self.decision_ctrl._log_decision("VETO", "broker_unverified", msg)
+                        self._risk_lock_announced = True
+                    self._sleep_poll(poll_s)
+                    continue
+
                 if self.risk_gate.is_locked:
                     lock_msg = f"{snap['lock_reason']} - press Reset on panel to resume"
                     self.state.set_status(lock_msg, is_alert=True)
@@ -851,7 +923,21 @@ class Agent:
                 )
 
                 if not outcome.approved or outcome.signal is None:
-                    if outcome.reason_code == "invalid_ai_json":
+                    if outcome.reason_code == "ai_offline":
+                        self.journal.record(
+                            "ai_offline",
+                            status=(ai_meta or {}).get("status"),
+                            reason=outcome.message,
+                            price=mid_price,
+                        )
+                        self.state.set_status("Qamar AI offline hai — trade ruka hai", is_alert=True)
+                    elif outcome.reason_code == "post_lock_confirmation":
+                        self._sync_risk_state()
+                        self.state.set_status(
+                            "Post-lock trade waiting confirmation (Confirm button or 'haan')",
+                            is_alert=False,
+                        )
+                    elif outcome.reason_code == "invalid_ai_json":
                         self.journal.record(
                             "ai_veto",
                             confidence=(ai_meta or {}).get("confidence"),

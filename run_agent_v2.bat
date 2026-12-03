@@ -9,7 +9,8 @@ echo ================================================== >> "%LOG_FILE%"
 
 echo.
 echo ==================================================
-echo   Qamar AI agent FX - Launcher v2
+echo   Qamar AI agent FX - Launcher v2 [LEGACY / BACKUP]
+echo   NOTE: Main launcher is run_agent.bat (keeps working cleanly here too)
 echo ==================================================
 echo.
 

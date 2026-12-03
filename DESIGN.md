@@ -28,20 +28,20 @@
 | Local execution | User ke Windows laptop par local Python app (`agent.py`). `auto_start: true` launch par khud START karta hai (`--no-auto-start` optional), dead-PID `agent.lock` khud clear hota hai, aur `candles_cache.jsonl` restart par fresh M1 candles restore karta hai. |
 | Terminal & Market | Sirf `XAU/USD` Exness Web Terminal par. |
 | Smart detection | Text/role/label-based Playwright locators + verify-after-write. |
-| TP / SL lazmi | Har trade par TP aur SL lagana lazmi (abhi default `5.0` / `3.0` andaza, demo mein tay hoga). |
-| Trailing & Breakeven rule | **`tpsl_fidelity: "strict"`** (`config.yaml` default): `25%` (`0.25`) cost-to-cost BE skip hota hai; SL sirf **`>=50%` target** (`trailing_trigger_pct: 0.50`) par `trailing_lock_pct: 0.30` (30% profit lock) + broker numeric verify ke saath move hota hai *(pre-strict logs `2026-11-30`/`2026-12-01` mein 25% BE chal chuka hai)*. |
-| Risk panel | Tkinter UI: `Normal` (`0.01`), `Medium` (`0.02`), `High` (`0.03`), `Low` (`0.01` - panel par `"TBD"`). |
+| TP / SL lazmi | Har trade par TP aur SL lagana lazmi; **custom TP/SL Ratio default `1:3`** (`rr_ratio: 3.0`, Panel `Risk` dialog se `1.0..10.0` live editable aur `user_settings.json` + `config.yaml` mein saved; fallback `5.0`/`3.0`). |
+| Trailing & Breakeven rule | **`tpsl_fidelity: "strict"`** (`config.yaml` default): Purana `25%` BE hata diya gaya hai. **`>=50%` target** (`breakeven_trigger_pct: 0.50`, `breakeven_offset: 0.0`) par cost-to-cost BE (`SL = entry`, spread-safe) aur **`50%` target** (`trailing_trigger_pct: 0.50`) par `trailing_lock_pct: 0.30` (30% profit lock) broker numeric verify ke saath chalta hai. |
+| Risk panel | Tkinter UI: `Normal` (`0.01`), `Medium` (`0.02`), `High` (`0.03`), `Low` (`0.005` - safe half lot). |
 | News filter | Sirf `USD` + `High` impact news par `-15` min pehle se `+30` min baad tak nayi trade band (`fail_closed: true`: calendar fail par `30m` fail-safe pause); khuli trade aur trailing chalti rahegi. |
-| Loss ke baad rule | `post_loss_action: "none"` (koi martingale NAHI) + `max_consecutive_losses: 0` (configurable). |
-| Balance point | `balance_point: null` (configurable; balance unreadable on live fail-safe -> WAIT). |
+| Loss ke baad rule | `post_loss_action: "none"` + **Custom Consecutive Loss Protection (`max_consecutive_losses: 3` default)**: sirf realized losses per-account ginti (win=`0`, BE close unchanged), configurable `lock_duration` (`day`/`cooldown`/`manual`), `lock_reset_mode` (`manual`/`auto`), aur `post_lock_mode` (`small_lot` `0.005` default / `confirm` / `normal`). |
+| Balance point | `balance_point: null` (configurable; balance unreadable on live fail-safe -> WAIT + ALERT). |
 | Daily Loss & Drawdown Gate | `risk_gate.py`: `daily_loss_limit_pct: 3.0` (`3.0%` daily loss realized + floating), `equity_drawdown_lock_pct: 5.0` (`5.0%` peak drawdown lock), `Asia/Karachi` midnight reset (`daily_reset_hour: 0`), aur lock **sirf manual `Reset` button se** khulega (open TP/SL intact). |
 | Voice & Tools (`live_voice.py`, `voice.py`, `assistant_tools.py`, `advisor.py`) | Ek hi natural Pakistani Urdu male voice **Asad (`ur-PK-AsadNeural`)** via Edge TTS, `mic_default: "off"` (`Mic OFF` par silent), `faster-whisper` (`small`, fallback `base`) auto Urdu+English STT, `OpenAI` streaming Qamar AI + tools (`get_time`, `get_price`, `web_search`, `get_news`, `get_weather`, sandboxed folder read) + proactive `TradingAdvisor` mashwara (never auto-executes without user confirmation). |
 | Trade Memory & Reconciliation | `LearningJournal` (`learning_journal_<account_id>.jsonl`) har trade (`entry`, `tp/sl`, `exit`, `pnl_usd`, `signal_reason`, `ai_confidence`, `news_status`, `spread`) account ID ke mutabiq alag yaad rakhta hai; har trade ke baad `verified_in_terminal` / `MISMATCH` check + har `60s` panel reconciliation (`unknown` jab panel unreadable ho) + har `300s` account switch check. |
 | TP/SL Fidelity (`trade_engine.py`, `config.yaml`) | **`tpsl_fidelity: "strict"`** (kabhi off nahi ho sakta): trade ke saath lagaye gaye TP/SL ko kabhi cut, badla ya jaldi close nahi kiya jata — tabdeeli sirf automatic `50% -> 30%` trailing rule ya user ki wazeh ijazat (`"haan"`) se hoti hai. |
-| Qamar AI (`ai_advisor.py`) | Multi-timeframe (`1M/5M/15M/30M/1H`) live confirmation + autonomous MTF entries (`max_sl_distance <= 5.00`, `min_rr >= 2.0`), `consult_cooldown_seconds: 15`, `fail_open: true` agar key missing/offline ho. Private key `ai_key.txt` mein (panel `AI Key` button se) aur masked as `***...XXXX`. |
+| Qamar AI (`ai_advisor.py`) | Multi-timeframe (`1M/5M/15M/30M/1H`) live confirmation + autonomous MTF entries (`max_sl_distance <= 5.00`, `min_rr >= 2.0`), `consult_cooldown_seconds: 15`, **`ai.fail_open: false`** (`config.yaml` default: key missing ya AI offline par `WAIT` `"Qamar AI offline hai"`). Private key `ai_key.txt` mein (panel `AI Key` button se) aur masked as `***...XXXX`. |
 | Mode-agnostic | Agent ke andar koi demo/live flag nahi; jo account Qamar browser mein login hoga usi par trade hogi. |
 | Account-type agnostic | Standard, Zero ya koi bhi account ho - screen/DOM dekh kar kaam karega. |
-| Active Strategy (`strategy.py`) | Default `liquidity_trap`: Real-time multi-timeframe (`1H`, `30M`, `15M`, `5M`, `1M`) scanning + fast intrabar execution (`intrabar_entry: true`, `mtf_scan: true`, `forbid_late_candle_seconds: 5`, `trade_cooldown_seconds: 10`), FFLC chop filtering, 3-Step Break-and-Retest continuations, Un-enticed reversals, V/A/W/M Stop-Loss Hunting, Anchor 1->2 Wick Trendlines & Double Traps, 4-Phase Fake Retests, Spatial Gap `<= 0.35`, Level-to-Level `$2` TP shave; SL capped at `$5` / `5.0`, `1:5` R:R TP, swift 3-candle exit `>= 0.50` + Immediate Profitability stagnation exit at `4` candles, `max_spread: 0.60`. Also supports `same_level_rule` via `config.yaml`. |
+| Active Strategy (`strategy.py`) | Default `liquidity_trap`: Real-time multi-timeframe (`1H`, `30M`, `15M`, `5M`, `1M`) scanning + fast intrabar execution (`intrabar_entry: true`, `mtf_scan: true`, `forbid_late_candle_seconds: 5`, `trade_cooldown_seconds: 10`), FFLC chop filtering, 3-Step Break-and-Retest continuations, Un-enticed reversals, V/A/W/M Stop-Loss Hunting, Anchor 1->2 Wick Trendlines & Double Traps, 4-Phase Fake Retests, Spatial Gap `<= 0.35`, Level-to-Level `$2` TP shave; SL capped at `$5` / `5.0`, **`1:3` custom R:R TP** (`rr_ratio: 3.0`), swift 3-candle exit `>= 0.50` + Immediate Profitability stagnation exit at `4` candles, `max_spread: 0.60`. Also supports `same_level_rule` via `config.yaml`. |
 
 ---
 
@@ -72,7 +72,7 @@
 | 11 | Kill switch | `request_stop()` -> loop max 2s mein rukega. Khuli trade force-close nahi (TP/SL hifazat hai). Browser band (agar khud khola ho), journal safe, lock drop, panel `STOPPED`. Hotkey fail ho to startup warning; button + `Ctrl+C` hamesha chalenge. |
 | 12 | Pehle se ek se zyada positions khuli hon | Agent sirf ek trade manage karta hai. Shuru mein position khuli mile to nayi trade nahi; pehli ke band hone ka intezaar + user ko ittila. Apni trade ki pehchan journal ke time + side + volume se. |
 | 13 | Stale element / page structure badal jaye | Har action par fresh DOM scan; 3 retries (`1s` gap) + page rescan fallback; phir bhi na mile to trading pause + `page_changes.jsonl` log. |
-| 14 | Double order ka khatra | Buy/Sell par ek hi click. Phir `positions` mein tasdeeq (5s). Tasdeeq na ho to dobara click nahi - pehle check ke reject hua ya delay; bilkul na mile to fail aur ruk jao. |
+| 14 | Double order ka khatra | Buy/Sell par ek hi click. Phir `positions` mein baseline count vs new position tasdeeq (`10s`, `entry_confirm_timeout_seconds: 10`). Tasdeeq na ho to `error_entry_unconfirmed.png` screenshot aur dobara click nahi. |
 | 15 | Click ke baad confirmation dialog | Order click ke baad 1s waqfa, phir 3s tak `"Confirm"` / `"Place order"` button check; nazar aaye to dabao, warna tasdeeq step par aage barho. |
 | 16 | Slippage - click se pehle ki price vs asal entry | TP/SL hamesha asal entry price (`positions` list se, gold range `1000..10000`) par. Na mile to fresh mid price best-effort, bilkul na mile to entry abort; TP/SL fail par Case 6 flow. |
 | 17 | Balance / Spread parhna fail | **Fail-Safe WAIT:** Live market data, spread, ya balance unreadable ho to nayi trade pause (`WAIT`). Balance <= `balance_point` par nayi trades band. |
@@ -91,10 +91,10 @@
 
 ---
 
-## 6. TBD / Pending Items (Invent Nahi Karne)
-- `risk.lots.Low`: Filhal `0.01`, panel par `"TBD"` dikhayi dega jab tak user final lot na bataye.
-- `risk.balance_point`: `null` (pending - user tay karega).
-- `risk.post_loss_action`: `"none"` (pending - user loss ke baad ka rule baad mein batayega).
-- `trading.tp_distance` / `sl_distance`: `5.0` / `3.0` (tentative andaza - demo testing mein final hoga).
-- Strategy: **Same Level Rule** (`strategy.py`) lagayi ja chuki hai (`random_test_mode: false`).
-- Daily Loss & Drawdown Gate: Configurable (`3.0%` daily / `5.0%` drawdown default) via `config.yaml` and Panel `Risk` dialog; manual `Reset` required.
+## 6. Configured Defaults & Future Hooks
+- `risk.lots.Low`: `0.005` (`0.01 / 2`, safe lot; volume precision `.3f`).
+- `risk.balance_point` / `risk.post_loss.balance_point`: `null` (configurable future hook).
+- `risk.post_loss_action` / `risk.post_loss.action`: `"none"` (configurable future hook; martingale/recovery forbidden).
+- `trading.rr_ratio` / `strategy.rr_ratio`: `3.0` (`1:3` custom R:R default, editable `1.0..10.0` in Panel `Risk` dialog and synced to `user_settings.json`).
+- Strategy: **Liquidity Trap (`liquidity_trap`)** active default (`same_level_rule` supported via `config.yaml`, `random_test_mode: false`).
+- Daily Loss (`3.0%`), Drawdown (`5.0%`), & Custom Consecutive Loss Gate (`3` losses default, `small_lot` `0.005` post-lock default): Configurable via `config.yaml` and Panel `Risk` dialog; manual `Reset` required.

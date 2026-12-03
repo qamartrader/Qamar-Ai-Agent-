@@ -229,7 +229,7 @@ def build_market_snapshot(
         "risk_bounds": {
             "min_sl_distance": float(scfg.get("min_sl_distance", 1.00)),
             "max_sl_distance": float(scfg.get("max_sl_distance", 5.00)),
-            "rr_ratio": float(scfg.get("rr_ratio", 5.0)),
+            "rr_ratio": float(config.get("trading", {}).get("rr_ratio", scfg.get("rr_ratio", 3.0))),
             "level_tp_offset": float(scfg.get("level_tp_offset", 2.00)),
         },
         "recent_m1_candles": recent,
@@ -260,7 +260,7 @@ class AIAdvisor:
         self.consult_cooldown_seconds = float(ai_cfg.get("consult_cooldown_seconds", 15))
         self.min_rr = float(ai_cfg.get("min_rr", 2.0))
         self.timeout_seconds = float(ai_cfg.get("timeout_seconds", 10))
-        self.fail_open = bool(ai_cfg.get("fail_open", True))
+        self.fail_open = bool(ai_cfg.get("fail_open", False))
 
         self.last_error: str | None = None
         self.last_summary: str = "Qamar AI idle"
@@ -332,7 +332,13 @@ class AIAdvisor:
         scfg = self.config.get("strategy", {})
         min_sl = float(scfg.get("min_sl_distance", 1.00))
         max_sl = float(scfg.get("max_sl_distance", 5.00))
-        rr_ratio = float(scfg.get("rr_ratio", 5.0))
+        rr_ratio = float(
+            getattr(
+                strategy,
+                "rr_ratio",
+                self.config.get("trading", {}).get("rr_ratio", scfg.get("rr_ratio", 3.0)),
+            )
+        )
         tp_offset = float(scfg.get("level_tp_offset", 2.00))
         swift_c = int(scfg.get("swift_exit_candles", 3))
         stag_c = int(scfg.get("stagnation_exit_candles", 4))
@@ -390,9 +396,15 @@ class AIAdvisor:
             return None, {"status": "wait", "reason": "missing-market-data"}
 
         if not self.has_api_key():
-            self.last_summary = "Qamar AI key missing"
-            meta = {"status": "no-key", "reason": "Qamar AI key missing"}
-            return (candidate_signal if self.fail_open else None), meta
+            if not self.fail_open:
+                self.last_summary = "Qamar AI offline hai — trade ruka hai"
+                return None, {
+                    "status": "no-key",
+                    "fail_open": False,
+                    "reason": "Qamar AI offline hai — trade ruka hai (API key missing)",
+                }
+            self.last_summary = "Qamar AI key missing (fail-open)"
+            return candidate_signal, {"status": "no-key", "fail_open": True, "reason": "Qamar AI key missing"}
 
         now_mono = time.monotonic()
         if candidate_signal is None:
@@ -436,9 +448,15 @@ class AIAdvisor:
             return None, {"status": "invalid-json", "reason": str(exc)}
         except Exception as exc:
             self.last_error = str(exc)
+            if not self.fail_open:
+                self.last_summary = "Qamar AI offline hai — trade ruka hai"
+                return None, {
+                    "status": "error",
+                    "fail_open": False,
+                    "reason": f"Qamar AI offline hai — trade ruka hai ({type(exc).__name__})",
+                }
             self.last_summary = f"Qamar AI offline ({type(exc).__name__})"
-            meta = {"status": "error", "reason": str(exc)}
-            return (candidate_signal if self.fail_open else None), meta
+            return candidate_signal, {"status": "error", "fail_open": True, "reason": str(exc)}
 
         if candidate_signal is not None:
             cand_dir = candidate_signal.side.upper()
