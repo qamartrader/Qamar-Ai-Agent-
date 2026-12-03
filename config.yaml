@@ -24,7 +24,10 @@ trading:
   sl_distance: 3.0
   tpsl_fidelity: "strict"      # strict (kabhi off na karein): diya gaya TP/SL cut/change/early-close NAHI hoga
 
-  # Trailing rule: TP target ke 50% par trailing ON hokar 30% profit lock karta hai.
+  # Trailing / BE verified rule:
+  # - Pre-strict live logs (2026-11-30 to 2026-12-01, trades_log.jsonl) show 25% BE (entry +/- 0.25).
+  # - Current code (with tpsl_fidelity: "strict" above) skips premature 25% BE in trade_engine.py
+  #   and ONLY moves SL automatically at trailing_trigger_pct: 0.50 (50% target -> locks 30%).
   breakeven_trigger_pct: 0.25
   breakeven_offset: 0.25
   trailing_trigger_pct: 0.50   # plan: 50-60%
@@ -72,7 +75,16 @@ risk:
   post_loss_action: "none"     # koi martingale NAHI
   balance_point: null          # null = abhi tay nahi
 
-  # Daily loss limit: user ne mana kiya hai - yahan NAHI hai.
+  # Safety Risk Gate limits (configurable yahan aur Panel "Risk" dialog se; Reset manual hai)
+  daily_loss_limit_pct: 3.0        # equity ka 3% (e.g. $466.96 par ~$14.01); 0 = off
+  equity_drawdown_lock_pct: 5.0    # peak equity se 5% drawdown par lock; 0 = off
+  daily_reset_timezone: "Asia/Karachi"
+  daily_reset_hour: 0              # Pakistan time daily counter reset (locked state manual Reset se khulega)
+  max_consecutive_losses: 0        # 0 = off; lagatar losses par lock
+  max_open_positions: 1            # ek waqt mein max open positions (default 1)
+  max_total_exposure_lots: 0.05    # total open exposure limit (lots); 0 = off
+  commission_per_lot: 0.0          # optional USD round-trip commission per lot
+  state_file: "risk_state.json"    # lock status restart par bhi barqarar rakhega
 
 news_filter:
   enabled: true

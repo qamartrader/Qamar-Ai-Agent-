@@ -397,25 +397,37 @@ class ExnessTerminal:
             return None
         return round(abs(buy_val - sell_val), 4)
 
-    def get_balance(self) -> float | None:
-        """Page par Balance wali patti se current balance nikalta hai; na mile to None."""
+    def get_account_metrics(self) -> dict[str, float | None]:
+        """Reads live balance and equity from Exness Web Terminal body text."""
         page = self._require_page()
         try:
             body_text = page.locator("body").inner_text(timeout=2000)
         except Exception:
-            return None
+            return {"balance": None, "equity": None}
         cleaned = re.sub(r"(?<=\d),(?=\d)", "", _strip_bidi(body_text))
-        match = re.search(
-            r"balance\s*[:\-\s]*(?:\$|usd)?\s*(\d+(?:\.\d+)?)",
-            cleaned,
-            re.IGNORECASE,
-        )
-        if not match:
-            return None
-        try:
-            return float(match.group(1))
-        except ValueError:
-            return None
+
+        def _extract(label: str) -> float | None:
+            m = re.search(
+                rf"{label}\s*[:\-\s]*(?:\$|usd)?\s*(-?\d+(?:\.\d+)?)",
+                cleaned,
+                re.IGNORECASE,
+            )
+            if not m:
+                return None
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+
+        return {"balance": _extract("balance"), "equity": _extract("equity")}
+
+    def get_balance(self) -> float | None:
+        """Page par Balance wali patti se current balance nikalta hai; na mile to None."""
+        return self.get_account_metrics().get("balance")
+
+    def get_equity(self) -> float | None:
+        """Page par Equity wali patti se current equity nikalta hai; na mile to None."""
+        return self.get_account_metrics().get("equity")
 
     def _read_row_text(self, row: Locator) -> str:
         try:
@@ -535,22 +547,40 @@ class ExnessTerminal:
                     has_sl = True
                     tp_price = None
                     sl_price = None
+                    volume_val = None
+                    pnl_val = None
+                    low_txt = row_text.lower()
+                    side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "")
                     try:
                         tp_cell = row.locator("[data-test='tp']")
                         sl_cell = row.locator("[data-test='sl']")
+                        vol_cell = row.locator("[data-test='volume']")
+                        pnl_cell = row.locator("[data-test='pnl'], [data-test='profit']")
                         if tp_cell.count() > 0:
                             tp_price = _parse_number(self._read_row_text(tp_cell.first))
                             has_tp = tp_price is not None
                         if sl_cell.count() > 0:
                             sl_price = _parse_number(self._read_row_text(sl_cell.first))
                             has_sl = sl_price is not None
+                        if vol_cell.count() > 0:
+                            volume_val = _parse_number(self._read_row_text(vol_cell.first))
+                        if pnl_cell.count() > 0:
+                            pnl_val = _parse_number(self._read_row_text(pnl_cell.first))
                     except Exception:
                         pass
+                    if volume_val is None:
+                        for n in nums:
+                            if 0.005 <= float(n) <= 50.0:
+                                volume_val = float(n)
+                                break
                     positions.append(
                         {
                             "raw": _strip_bidi(row_text).strip(),
                             "numbers": nums,
+                            "side": side_guess,
                             "open_price": open_price,
+                            "volume": volume_val,
+                            "unrealized_pnl": pnl_val,
                             "has_tp": has_tp,
                             "has_sl": has_sl,
                             "tp_price": tp_price,
@@ -701,12 +731,20 @@ class ExnessTerminal:
             self._dismiss_modify_popup_if_open(page)
             if tp is not None:
                 tp_cell = row.locator("[data-test='tp']")
-                if tp_cell.count() > 0 and _parse_number(self._read_row_text(tp_cell.first)) is None:
-                    raise TerminalError("Take Profit did not update on the open row.")
+                if tp_cell.count() > 0:
+                    actual_tp = _parse_number(self._read_row_text(tp_cell.first))
+                    if actual_tp is None or abs(actual_tp - tp) > 0.25:
+                        raise TerminalError(
+                            f"Take Profit mismatch on broker row: expected {tp:.2f}, saw {actual_tp}"
+                        )
             if sl is not None:
                 sl_cell = row.locator("[data-test='sl']")
-                if sl_cell.count() > 0 and _parse_number(self._read_row_text(sl_cell.first)) is None:
-                    raise TerminalError("Stop Loss did not update on the open row.")
+                if sl_cell.count() > 0:
+                    actual_sl = _parse_number(self._read_row_text(sl_cell.first))
+                    if actual_sl is None or abs(actual_sl - sl) > 0.25:
+                        raise TerminalError(
+                            f"Stop Loss mismatch on broker row: expected {sl:.2f}, saw {actual_sl}"
+                        )
         except TerminalError:
             self._dismiss_modify_popup_if_open(page)
             raise

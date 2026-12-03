@@ -33,7 +33,7 @@ class RiskPanel:
     """3D Liquid Glass panel: risk levels, controls, Muse Mic button, Chat drawer, START & KILL SWITCH."""
 
     WIDTH = 420
-    HEIGHT = 674
+    HEIGHT = 710
 
     def __init__(
         self,
@@ -51,6 +51,8 @@ class RiskPanel:
         on_ptt_stop: Callable[[], None] | None = None,
         get_chat_history: Callable[[], list[dict[str, Any]]] | None = None,
         user_settings_path: str | Path | None = None,
+        on_risk_reset: Callable[[], Any] | None = None,
+        on_risk_limits_save: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -69,6 +71,8 @@ class RiskPanel:
         self.on_ptt_stop = on_ptt_stop
         self.get_chat_history = get_chat_history
         self.user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
+        self.on_risk_reset = on_risk_reset
+        self.on_risk_limits_save = on_risk_limits_save
 
         self.agent_name = str(config.get("agent_name", "Qamar AI agent FX"))
         self.hotkey = str(config.get("safety", {}).get("kill_switch_hotkey", "ctrl+shift+x"))
@@ -77,6 +81,7 @@ class RiskPanel:
         self._pressed_target: str | None = None
         self._guide_win: tk.Toplevel | None = None
         self._ai_win: tk.Toplevel | None = None
+        self._risk_win: tk.Toplevel | None = None
         self._chat_win: tk.Toplevel | None = None
         self._chat_text_widget: tk.Text | None = None
         self._chat_entry_var: tk.StringVar | None = None
@@ -117,11 +122,14 @@ class RiskPanel:
         self._ai_switch: dict[str, Any] = {}
         self._chat_btn_ids: dict[str, Any] = {}
         self._call_mic_btn_ids: dict[str, Any] = {}
+        self._risk_cfg_btn_ids: dict[str, Any] = {}
         self._ai_key_btn_ids: dict[str, Any] = {}
         self._guide_btn_ids: dict[str, Any] = {}
         self._start_btn_ids: dict[str, Any] = {}
         self._kill_btn_ids: dict[str, Any] = {}
+        self._reset_btn_ids: dict[str, Any] = {}
         self._status_pill: int = 0
+        self._risk_pill: int = 0
 
         self._draw_backdrop()
         self._draw_header()
@@ -157,7 +165,7 @@ class RiskPanel:
         s["card_hdr"] = make_glass_card_image(394, 72, radius=20.0, master=m)
         s["card_risk"] = make_glass_card_image(394, 184, radius=20.0, master=m)
         s["card_ctrl"] = make_glass_card_image(394, 172, radius=20.0, master=m)
-        s["card_foot"] = make_glass_card_image(394, 132, radius=20.0, master=m)
+        s["card_foot"] = make_glass_card_image(394, 168, radius=20.0, master=m)
 
         s["row_gold"] = make_glass_row_image(368, 34, radius=13.0, variant="gold", master=m)
         s["row_ice"] = make_glass_row_image(368, 34, radius=13.0, variant="ice", master=m)
@@ -166,6 +174,8 @@ class RiskPanel:
         s["sub_status"] = make_glass_row_image(368, 38, radius=13.0, variant="ice", master=m)
         s["sub_status_alert"] = make_glass_row_image(368, 38, radius=13.0, variant="alert", master=m)
         s["sub_trade"] = make_glass_row_image(368, 30, radius=11.0, variant="ice", master=m)
+        s["sub_risk"] = make_glass_row_image(294, 28, radius=11.0, variant="ice", master=m)
+        s["sub_risk_alert"] = make_glass_row_image(294, 28, radius=11.0, variant="alert", master=m)
 
         s["orb_on"] = make_radio_orb_image(24, selected=True, master=m)
         s["orb_off"] = make_radio_orb_image(24, selected=False, master=m)
@@ -188,10 +198,16 @@ class RiskPanel:
         s["btn_mic_off_h"] = make_gel_button_image(42, 36, theme="mic_off", hover=True, master=m)
         s["btn_mic_on"] = make_gel_button_image(42, 36, theme="mic_on", hover=False, master=m)
         s["btn_mic_on_h"] = make_gel_button_image(42, 36, theme="mic_on", hover=True, master=m)
-        s["btn_aqua_key"] = make_gel_button_image(88, 28, theme="aqua", hover=False, master=m)
-        s["btn_aqua_key_h"] = make_gel_button_image(88, 28, theme="aqua", hover=True, master=m)
-        s["btn_aqua_guide"] = make_gel_button_image(82, 28, theme="aqua", hover=False, master=m)
-        s["btn_aqua_guide_h"] = make_gel_button_image(82, 28, theme="aqua", hover=True, master=m)
+        s["btn_aqua_risk"] = make_gel_button_image(62, 26, theme="aqua", hover=False, master=m)
+        s["btn_aqua_risk_h"] = make_gel_button_image(62, 26, theme="aqua", hover=True, master=m)
+        s["btn_aqua_key"] = make_gel_button_image(76, 26, theme="aqua", hover=False, master=m)
+        s["btn_aqua_key_h"] = make_gel_button_image(76, 26, theme="aqua", hover=True, master=m)
+        s["btn_aqua_guide"] = make_gel_button_image(68, 26, theme="aqua", hover=False, master=m)
+        s["btn_aqua_guide_h"] = make_gel_button_image(68, 26, theme="aqua", hover=True, master=m)
+        s["btn_reset"] = make_gel_button_image(68, 28, theme="aqua", hover=False, master=m)
+        s["btn_reset_h"] = make_gel_button_image(68, 28, theme="aqua", hover=True, master=m)
+        s["btn_reset_hot"] = make_gel_button_image(68, 28, theme="green", hover=False, master=m)
+        s["btn_reset_hot_h"] = make_gel_button_image(68, 28, theme="green", hover=True, master=m)
 
     def _load_icon(self) -> None:
         self._icon_img = None
@@ -296,13 +312,27 @@ class RiskPanel:
         c.create_image(210, 372, image=self._sprites["card_ctrl"])
         c.create_text(30, 307, anchor="w", text="CONTROLS", font=("Segoe UI", 9, "bold"), fill="#1d4ed8")
 
-        ak_bg = c.create_image(266, 307, image=self._sprites["btn_aqua_key"], tags=("btn_ai_key",))
+        rc_bg = c.create_image(211, 307, image=self._sprites["btn_aqua_risk"], tags=("btn_risk_cfg",))
+        c.create_polygon(
+            188, 301, 198, 301, 198, 308, 193, 313, 188, 308,
+            fill="#93c5fd", outline="#1d4ed8", width=1.3, tags=("btn_risk_cfg",),
+        )
+        rc_txt = c.create_text(
+            220, 307, text="Risk",
+            font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_risk_cfg",),
+        )
+        self._risk_cfg_btn_ids = {"bg": rc_bg, "txt": rc_txt}
+        c.tag_bind("btn_risk_cfg", "<Button-1>", lambda _e: self.open_risk_settings_dialog())
+        c.tag_bind("btn_risk_cfg", "<Enter>", lambda _e: self._set_hover("btn_risk_cfg"))
+        c.tag_bind("btn_risk_cfg", "<Leave>", lambda _e: self._set_hover(None))
+
+        ak_bg = c.create_image(285, 307, image=self._sprites["btn_aqua_key"], tags=("btn_ai_key",))
         # Crisp sapphire key glyph beside "AI Key" text (keeps exact itemcget == "AI Key")
-        c.create_oval(232, 304, 239, 311, fill="#93c5fd", outline="#1d4ed8", width=1.4, tags=("btn_ai_key",))
-        c.create_line(239, 307, 247, 307, fill="#1d4ed8", width=1.8, tags=("btn_ai_key",))
-        c.create_line(244, 307, 244, 311, fill="#1d4ed8", width=1.5, tags=("btn_ai_key",))
+        c.create_oval(252, 304, 259, 311, fill="#93c5fd", outline="#1d4ed8", width=1.4, tags=("btn_ai_key",))
+        c.create_line(259, 307, 267, 307, fill="#1d4ed8", width=1.8, tags=("btn_ai_key",))
+        c.create_line(264, 307, 264, 311, fill="#1d4ed8", width=1.5, tags=("btn_ai_key",))
         ak_txt = c.create_text(
-            276, 307, text="AI Key",
+            294, 307, text="AI Key",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_ai_key",),
         )
         self._ai_key_btn_ids = {"bg": ak_bg, "txt": ak_txt}
@@ -310,9 +340,9 @@ class RiskPanel:
         c.tag_bind("btn_ai_key", "<Enter>", lambda _e: self._set_hover("btn_ai_key"))
         c.tag_bind("btn_ai_key", "<Leave>", lambda _e: self._set_hover(None))
 
-        g_bg = c.create_image(355, 307, image=self._sprites["btn_aqua_guide"], tags=("btn_guide",))
+        g_bg = c.create_image(362, 307, image=self._sprites["btn_aqua_guide"], tags=("btn_guide",))
         g_txt = c.create_text(
-            355, 307, text="? Guide",
+            362, 307, text="? Guide",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_guide",),
         )
         self._guide_btn_ids = {"bg": g_bg, "txt": g_txt}
@@ -382,7 +412,7 @@ class RiskPanel:
 
     def _draw_footer_card(self) -> None:
         c = self.canvas
-        c.create_image(210, 598, image=self._sprites["card_foot"])
+        c.create_image(210, 614, image=self._sprites["card_foot"])
         self._status_pill = c.create_image(210, 561, image=self._sprites["sub_status"])
         self._status_text = c.create_text(
             36, 561, anchor="w", width=self.WIDTH - 76,
@@ -396,16 +426,33 @@ class RiskPanel:
             font=("Segoe UI", 10, "bold"), fill="#1d4ed8",
         )
 
+        # Deterministic Risk Gate summary + Manual Reset pill button
+        self._risk_pill = c.create_image(173, 637, image=self._sprites["sub_risk"])
+        self._risk_text = c.create_text(
+            36, 637, anchor="w", width=274,
+            text=self.state.risk_summary,
+            font=("Segoe UI", 8, "bold"), fill="#0f172a",
+        )
+        rs_bg = c.create_image(360, 637, image=self._sprites["btn_reset"], tags=("btn_reset",))
+        rs_txt = c.create_text(
+            360, 637, text="Reset",
+            font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_reset",),
+        )
+        self._reset_btn_ids = {"bg": rs_bg, "txt": rs_txt}
+        c.tag_bind("btn_reset", "<Button-1>", lambda _e: self._flash_press("btn_reset", self._handle_risk_reset))
+        c.tag_bind("btn_reset", "<Enter>", lambda _e: self._set_hover("btn_reset"))
+        c.tag_bind("btn_reset", "<Leave>", lambda _e: self._set_hover(None))
+
         # Clean vector blue newspaper icon matching reference
-        c.create_rectangle(33, 627, 51, 643, fill="#dbeafe", outline="#2563eb", width=1.4)
-        c.create_rectangle(36, 630, 42, 635, fill="#2563eb", outline="")
-        c.create_line(44, 631, 49, 631, fill="#2563eb", width=1.4)
-        c.create_line(44, 634, 49, 634, fill="#2563eb", width=1.4)
-        c.create_line(36, 638, 49, 638, fill="#1d4ed8", width=1.3)
-        c.create_line(36, 640, 46, 640, fill="#1d4ed8", width=1.3)
+        c.create_rectangle(33, 666, 51, 682, fill="#dbeafe", outline="#2563eb", width=1.4)
+        c.create_rectangle(36, 669, 42, 674, fill="#2563eb", outline="")
+        c.create_line(44, 670, 49, 670, fill="#2563eb", width=1.4)
+        c.create_line(44, 673, 49, 673, fill="#2563eb", width=1.4)
+        c.create_line(36, 677, 49, 677, fill="#1d4ed8", width=1.3)
+        c.create_line(36, 679, 46, 679, fill="#1d4ed8", width=1.3)
 
         self._news_text = c.create_text(
-            58, 636, anchor="w", width=self.WIDTH - 90,
+            58, 674, anchor="w", width=self.WIDTH - 90,
             text="Next USD High news: checking calendar...",
             font=("Segoe UI", 9, "bold"), fill="#0f172a",
         )
@@ -438,6 +485,129 @@ class RiskPanel:
     def _handle_start_click(self) -> None:
         if not self.state.running:
             self.on_start()
+
+    def _handle_risk_reset(self) -> None:
+        if callable(self.on_risk_reset):
+            try:
+                self.on_risk_reset()
+            except Exception as exc:
+                print(f"[Panel warning] Risk reset failed: {exc}")
+        else:
+            self.state.set_risk_status(locked=False, reason="", summary="Risk: Reset manually")
+        self._sync_controls()
+
+    def close_risk_settings_dialog(self) -> None:
+        if self._risk_win is not None:
+            try:
+                if self._risk_win.winfo_exists():
+                    self._risk_win.destroy()
+            except Exception:
+                pass
+            self._risk_win = None
+
+    def open_risk_settings_dialog(self) -> None:
+        if self._risk_win is not None:
+            try:
+                if self._risk_win.winfo_exists():
+                    self._risk_win.lift()
+                    self._risk_win.focus_force()
+                    return
+            except Exception:
+                self._risk_win = None
+
+        win = tk.Toplevel(self.root)
+        win.title(f"{self.agent_name} - Risk Safety Limits")
+        win.geometry("430x380")
+        win.configure(bg="#04070e")
+        win.resizable(False, False)
+        if self._icon_img is not None:
+            try:
+                win.iconphoto(False, self._icon_img)
+            except Exception:
+                pass
+        win.protocol("WM_DELETE_WINDOW", self.close_risk_settings_dialog)
+
+        card = tk.Frame(win, bg="#f0f7ff", highlightbackground="#93c5fd", highlightthickness=2)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        tk.Label(
+            card,
+            text="Deterministic Risk Gate (Veto-Only Protection)",
+            bg="#f0f7ff", fg="#0f172a", font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(
+            card,
+            text="Safety locks never modify open TP/SL and only unlock via Manual Reset.",
+            bg="#f0f7ff", fg="#475569", font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        rcfg = self.config.get("risk", {})
+        fields = [
+            ("daily_loss_limit_pct", "Daily Loss Limit (% equity, 0=off):", str(rcfg.get("daily_loss_limit_pct", 3.0))),
+            ("equity_drawdown_lock_pct", "Equity Drawdown Lock (% peak, 0=off):", str(rcfg.get("equity_drawdown_lock_pct", 5.0))),
+            ("max_consecutive_losses", "Max Consecutive Losses (0=off):", str(rcfg.get("max_consecutive_losses", 0))),
+            ("max_open_positions", "Max Open Positions:", str(rcfg.get("max_open_positions", 1))),
+            ("max_total_exposure_lots", "Max Total Exposure (lots):", str(rcfg.get("max_total_exposure_lots", 0.05))),
+            ("daily_reset_hour", "Karachi Reset Hour (0-23 PKT):", str(rcfg.get("daily_reset_hour", 0))),
+        ]
+        vars_map: dict[str, tk.StringVar] = {}
+        form = tk.Frame(card, bg="#f0f7ff")
+        form.pack(fill="x", padx=12, pady=2)
+        for idx, (key, label, initial) in enumerate(fields):
+            tk.Label(
+                form, text=label, bg="#f0f7ff", fg="#0f172a", font=("Segoe UI", 8, "bold"), anchor="w",
+            ).grid(row=idx, column=0, sticky="w", pady=4)
+            sv = tk.StringVar(value=initial)
+            tk.Entry(
+                form, textvariable=sv, width=10, font=("Segoe UI", 9), bg="#ffffff", relief="solid", bd=1,
+            ).grid(row=idx, column=1, sticky="e", padx=(10, 0), pady=4)
+            vars_map[key] = sv
+        form.grid_columnconfigure(0, weight=1)
+
+        msg_lbl = tk.Label(
+            card, text="Values save live & persist to config.yaml.", bg="#f0f7ff", fg="#64748b", font=("Segoe UI", 8),
+        )
+        msg_lbl.pack(anchor="w", padx=12, pady=(6, 6))
+
+        def _save_limits() -> None:
+            try:
+                updates = {
+                    "daily_loss_limit_pct": max(0.0, float(vars_map["daily_loss_limit_pct"].get().strip())),
+                    "equity_drawdown_lock_pct": max(0.0, float(vars_map["equity_drawdown_lock_pct"].get().strip())),
+                    "max_consecutive_losses": max(0, int(float(vars_map["max_consecutive_losses"].get().strip()))),
+                    "max_open_positions": max(1, int(float(vars_map["max_open_positions"].get().strip()))),
+                    "max_total_exposure_lots": max(0.0, float(vars_map["max_total_exposure_lots"].get().strip())),
+                    "daily_reset_hour": max(0, min(23, int(float(vars_map["daily_reset_hour"].get().strip())))),
+                }
+            except ValueError:
+                msg_lbl.configure(text="Please enter valid numbers in all fields.", fg="#dc2626")
+                return
+
+            if callable(self.on_risk_limits_save):
+                try:
+                    self.on_risk_limits_save(updates)
+                except Exception as exc:
+                    msg_lbl.configure(text=f"Save failed: {exc}", fg="#dc2626")
+                    return
+            else:
+                self.config.setdefault("risk", {}).update(updates)
+            msg_lbl.configure(text="Saved! New risk limits are active now.", fg="#15803d")
+
+        btn_row = tk.Frame(card, bg="#f0f7ff")
+        btn_row.pack(fill="x", padx=12, pady=(4, 10))
+        tk.Button(
+            btn_row, text="Save Limits", command=_save_limits, bg="#16a34a", fg="#ffffff",
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=4, cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            btn_row, text="Reset Lock Now", command=self._handle_risk_reset, bg="#f59e0b", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=4, cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            btn_row, text="Close", command=self.close_risk_settings_dialog, bg="#cbd5e1", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=4, cursor="hand2",
+        ).pack(side="right")
+        self._risk_win = win
 
     def select_risk(self, level: str) -> None:
         self.state.set_risk_level(level)
@@ -892,13 +1062,18 @@ class RiskPanel:
             "1. SETUP & TERMINAL CONNECTION\n"
             "   - Keep Exness Web Terminal open on XAU/USD inside Qamar Chrome.\n"
             "   - Paste your private key via the 'AI Key' button to enable Qamar AI.\n\n"
-            "2. RISK LEVEL (Applies to next trade)\n"
-            "   - Normal (0.01 lot), Medium (0.02 lot), High (0.03 lot), Low (TBD).\n"
-            "   - Risk selection updates dynamically for the NEXT trade.\n\n"
+            "2. RISK LEVEL & DETERMINISTIC RISK GATE\n"
+            "   - Risk Level: Normal (0.01 lot), Medium (0.02), High (0.03), Low (TBD).\n"
+            "   - Click 'Risk' to configure Daily Loss Limit % (3% default, Asia/Karachi reset),\n"
+            "     Equity Drawdown Lock % (5% default), Consecutive Losses & Exposure.\n"
+            "   - If a safety lock triggers, new trades stop while open trade TP/SL stays\n"
+            "     untouched. Press the 'Reset' button on the panel to resume trading.\n\n"
             "3. LIQUIDITY-TRAP STRATEGY & STRICT TP/SL\n"
             "   - Watches M15/M5/M1 zones; enters on confirmed trap reversals & W-wait\n"
             "     to W-pattern breach / trendline sweep without premature exits.\n"
-            "   - Every trade opens with strict TP & SL; trailing moves only after >=50%.\n\n"
+            "   - Every trade attaches verified TP & SL on Exness. In strict fidelity mode,\n"
+            "     SL trails automatically at >=50% profit (30% lock) after broker SL confirm\n"
+            "     (pre-strict 25% BE logs remain historical only).\n\n"
             "4. LIVE CHAT & VOICE CALL (ASAD)\n"
             "   - Header 'Chat' switch: open/hide synced Live Chat anytime (closing\n"
             "     Chat keeps trading running).\n"
@@ -1006,6 +1181,10 @@ class RiskPanel:
         )
         c.itemconfigure(self._kill_btn_ids["bg"], image=self._sprites[kill_key])
 
+        if self._risk_cfg_btn_ids:
+            r_sprite = "btn_aqua_risk_h" if self._hover_target == "btn_risk_cfg" else "btn_aqua_risk"
+            c.itemconfigure(self._risk_cfg_btn_ids["bg"], image=self._sprites[r_sprite])
+
         if self._ai_key_btn_ids:
             k_sprite = "btn_aqua_key_h" if self._hover_target == "btn_ai_key" else "btn_aqua_key"
             c.itemconfigure(self._ai_key_btn_ids["bg"], image=self._sprites[k_sprite])
@@ -1013,6 +1192,17 @@ class RiskPanel:
         if self._guide_btn_ids:
             g_sprite = "btn_aqua_guide_h" if self._hover_target == "btn_guide" else "btn_aqua_guide"
             c.itemconfigure(self._guide_btn_ids["bg"], image=self._sprites[g_sprite])
+
+        if self._reset_btn_ids:
+            hov_rs = self._hover_target == "btn_reset"
+            if self.state.risk_locked:
+                rs_sprite = "btn_reset_hot_h" if hov_rs else "btn_reset_hot"
+                c.itemconfigure(self._reset_btn_ids["bg"], image=self._sprites[rs_sprite])
+                c.itemconfigure(self._reset_btn_ids["txt"], fill="#ffffff")
+            else:
+                rs_sprite = "btn_reset_h" if hov_rs else "btn_reset"
+                c.itemconfigure(self._reset_btn_ids["bg"], image=self._sprites[rs_sprite])
+                c.itemconfigure(self._reset_btn_ids["txt"], fill="#0f172a")
 
         if self._call_mic_btn_ids:
             hov_m = self._hover_target == "btn_call_mic"
@@ -1081,6 +1271,14 @@ class RiskPanel:
             c.itemconfigure(self._status_pill, image=self._sprites["sub_status"])
             c.itemconfigure(self._status_text, fill="#0f172a")
 
+        c.itemconfigure(self._risk_text, text=self.state.risk_summary)
+        if self.state.risk_locked:
+            c.itemconfigure(self._risk_pill, image=self._sprites["sub_risk_alert"])
+            c.itemconfigure(self._risk_text, fill="#991b1b")
+        else:
+            c.itemconfigure(self._risk_pill, image=self._sprites["sub_risk"])
+            c.itemconfigure(self._risk_text, fill="#0f172a")
+
         if self.news_filter is not None:
             ev = self.news_filter.next_event(datetime.now(self.news_filter.local_tz))
             if ev is not None:
@@ -1099,6 +1297,7 @@ class RiskPanel:
         self.close_chat()
         self.close_guide()
         self.close_ai_key_dialog()
+        self.close_risk_settings_dialog()
         if self._hotkey_registered:
             try:
                 import keyboard  # type: ignore

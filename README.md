@@ -69,7 +69,13 @@
   - **Mic is OFF by default (`mic_default: "off"`)** so the agent stays completely silent until you turn Mic ON using either the circular Mic icon in the header, the `Mic (Input)` toggle, or the **`Call`** button inside Chat.
   - Offline local **Whisper (`faster-whisper small`, fallback `base`)** listens with noise suppression, `1200ms` pause tolerance (survives mid-sentence breaths), and asks confirmation (`"Aap ne ye kaha tha ke '...'?"`) whenever speech confidence is low instead of guessing.
 - **Header `Chat` Pill:** Opens/closes the synced Live Chat drawer without interrupting voice or trading. Typed questions and spoken voice turns share the same AI conversation, tools (live price, time, news, weather, web search, read-only project inspection), and history. Any user chat message immediately stops background commentary and enforces a `60s` quiet window before commentary resumes.
-- **`News Filter (USD High -15/+30m)` & `Qamar AI Advisor`:** Automatically avoids trading during USD High-impact news windows and monitors open trades (`25%` cost-to-cost breakeven, `50%+` trailing lock) while asking confirmation before any manual adjustment.
+- **`News Filter (USD High -15/+30m)` & `Qamar AI Advisor`:** Automatically avoids trading during USD High-impact news windows. Every trade opens with attached TP & SL verified on the broker row. In `tpsl_fidelity: "strict"` mode (current default), premature 25% breakeven pulls are skipped and SL trails automatically only at `>=50%` profit (`trailing_lock_pct: 0.30`) after numeric confirmation on the Exness row *(historical pre-strict logs in `trades_log.jsonl` from 2026-11-30 / 2026-12-01 recorded 25% BE runs before strict mode was enabled)*.
+- **Deterministic Risk Safety Gate (`Risk` button & Manual `Reset` button):**
+  - Enforces **veto-only** protection (strategy/signals remain unchanged, and Qamar AI cannot override risk rules or pass invalid JSON):
+    - **Daily Loss Limit (`3.0%` default, configurable):** Monitors realized + floating P/L, resets daily counters per `Asia/Karachi` midnight (`daily_reset_hour: 0`), blocks new entries when breached while leaving open TP/SL untouched.
+    - **Equity Drawdown Lock (`5.0%` default, configurable):** Locks new entries if equity drops from peak while keeping open TP/SL intact.
+    - **Manual Reset Required:** Safety locks persist in `risk_state.json` and unlock **only** when you click **`Reset`** on the panel.
+    - **Additional Caps & Broker Guards:** Configurable `max_consecutive_losses`, `max_open_positions` (`1`), `max_total_exposure_lots`, duplicate-order cooldown/lock, TP/SL failure retry + emergency close/alert, and open-position reconciliation after browser reconnect.
 - **`? Guide` Button:** Opens the built-in quick guide dialog directly from the panel.
 
 ---

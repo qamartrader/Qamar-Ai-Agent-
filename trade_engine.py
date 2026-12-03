@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import threading
 import time
 from typing import Any, Callable
 
@@ -84,6 +85,7 @@ class TradeEngine:
         *,
         on_price: Callable[[float], None] | None = None,
         candle_count_fn: Callable[[], int] | None = None,
+        risk_gate: Any = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -92,6 +94,7 @@ class TradeEngine:
         self.voice = voice
         self.on_price = on_price
         self.candle_count_fn = candle_count_fn
+        self.risk_gate = risk_gate
 
         trading = config.get("trading", {})
         self.poll_seconds = float(trading.get("poll_seconds", 2))
@@ -103,6 +106,12 @@ class TradeEngine:
         self.trailing_lock_pct = float(trading.get("trailing_lock_pct", 0.30))
         self.tpsl_fidelity = str(trading.get("tpsl_fidelity", "strict")).strip().lower() or "strict"
         self.tp_sl_retry_seconds = 10.0
+        self.tpsl_retry_pause_s = float(trading.get("tpsl_retry_pause_seconds", 0.3))
+        self.duplicate_cooldown_s = float(trading.get("duplicate_cooldown_seconds", 12.0))
+        self._order_lock = threading.Lock()
+        self._last_click_mono = 0.0
+        self._last_click_sig: tuple[str, float | None, float | None] | None = None
+        self._last_entry_positions: list[dict[str, Any]] = []
         self.active_trade: Trade | None = None
 
     def _fail(
@@ -124,6 +133,7 @@ class TradeEngine:
         last_positions: list[dict[str, Any]] = []
         while True:
             last_positions = self.terminal.get_open_positions()
+            self._last_entry_positions = list(last_positions)
             for pos in last_positions:
                 for num in pos.get("numbers", []):
                     if GOLD_MIN_PRICE <= float(num) <= GOLD_MAX_PRICE:
@@ -138,6 +148,55 @@ class TradeEngine:
                 return float(mid)
         return None
 
+    def _verify_broker_tpsl_attached(self) -> bool:
+        """Confirms TP and SL exist on Exness row when broker row exposes price metadata."""
+        if not any("tp_price" in p or "sl_price" in p for p in self._last_entry_positions):
+            return True
+        positions = self.terminal.get_open_positions()
+        for pos in positions:
+            if "has_tp" in pos or "has_sl" in pos:
+                return bool(pos.get("has_tp")) and bool(pos.get("has_sl"))
+        return len(positions) > 0
+
+    def _verify_broker_sl(
+        self,
+        expected_sl: float,
+        tolerance: float = 0.25,
+        *,
+        current_positions: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Verifies broker row shows expected SL price when broker exposes row SL metadata."""
+        if current_positions is not None and not any("sl_price" in p for p in current_positions):
+            return True
+        positions = self.terminal.get_open_positions()
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        saw_sl_field = False
+        for pos in positions:
+            sl_val = pos.get("sl_price")
+            if sl_val is not None:
+                saw_sl_field = True
+                try:
+                    if abs(float(sl_val) - float(expected_sl)) <= tolerance:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        if saw_sl_field or live_mode:
+            return False
+        return True
+
+    def _sync_risk_state_to_panel(self) -> None:
+        if self.risk_gate is None:
+            return
+        try:
+            snap = self.risk_gate.status_snapshot()
+            self.state.set_risk_status(
+                locked=bool(snap["locked"]),
+                reason=str(snap["lock_reason"]),
+                summary=str(snap["summary"]),
+            )
+        except Exception:
+            pass
+
     def open_trade(
         self,
         side: str,
@@ -147,87 +206,170 @@ class TradeEngine:
         sl: float | None = None,
         swift_exit_candles: int = 0,
         stagnation_exit_candles: int = 0,
+        known_positions: list[dict[str, Any]] | None = None,
     ) -> Trade | None:
-        """4 steps mein trade kholta hai: Volume -> Click -> Entry tasdeeq -> TP/SL."""
-        lots = self.state.current_lots()
-        try:
-            self.terminal.set_volume(lots)
-        except (TerminalError, ControlNotFoundError) as exc:
-            self._fail(
-                f"Volume set failed: {exc}",
-                "Failed to set volume, trade cancelled.",
-                "volume_failed",
-                side=side,
-                volume=lots,
-            )
-            return None
-
-        try:
-            self.terminal.click_trade_button(side)
-        except (TerminalError, ControlNotFoundError) as exc:
-            self._fail(
-                f"Trade button click failed: {exc}",
-                "Buy or Sell button not found, trade skipped.",
-                "click_failed",
-                side=side,
-                volume=lots,
-            )
-            return None
-
-        entry = self._wait_for_entry(side, timeout_s=5.0)
-        if entry is None:
-            self._fail(
-                "Entry price not confirmed - skipped without double click.",
-                "Trade entry was not confirmed. Stopping to prevent duplicate orders.",
-                "entry_unconfirmed",
-                side=side,
-                volume=lots,
-            )
-            return None
-
-        if tp is not None and sl is not None:
-            target_tp, target_sl = round(float(tp), 2), round(float(sl), 2)
-        else:
-            target_tp, target_sl = compute_tp_sl(side, entry, self.tp_distance, self.sl_distance)
-
-        try:
-            side_clean = side.strip().lower()
-            if side_clean == "buy" and (target_tp <= entry or target_sl >= entry):
-                raise TerminalError(
-                    f"Slippage moved entry ({entry:.2f}) past TP/SL: TP={target_tp:.2f}, SL={target_sl:.2f}"
-                )
-            if side_clean == "sell" and (target_tp >= entry or target_sl <= entry):
-                raise TerminalError(
-                    f"Slippage moved entry ({entry:.2f}) past TP/SL: TP={target_tp:.2f}, SL={target_sl:.2f}"
-                )
-            self.terminal.set_tp_sl(target_tp, target_sl)
-        except (TerminalError, ControlNotFoundError):
-            self.voice.say("Danger! TP and SL failed to attach. Attempting to close trade.")
-            self.journal.record(
-                "error",
-                reason="tp_sl_failed",
-                side=side,
-                entry=entry,
-                tp=target_tp,
-                sl=target_sl,
-                volume=lots,
-            )
-            self.terminal.screenshot("error_tp_sl_failed.png")
-            if self.terminal.close_first_position():
-                self.journal.record(
-                    "close",
-                    result="closed-unprotected",
-                    side=side,
-                    entry=entry,
-                    volume=lots,
-                )
-                self.state.set_status("Trade closed because TP/SL failed to attach.")
+        """4 steps mein trade kholta hai: Guards -> Volume -> Click -> Entry tasdeeq -> TP/SL."""
+        with self._order_lock:
+            live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+            if self.active_trade is not None:
+                self.journal.record("skip", reason="duplicate_active_trade", side=side)
                 return None
 
-            self.state.set_status("DANGER: Trade is open without TP/SL!", is_alert=True)
-            self.voice.say("Danger! Trade is open without TP and SL. Please close it manually.")
-            self.state.set_trade_info(f"DANGER {side.upper()} {lots:.2f} @ {entry:.2f} (No TP/SL)")
-            t_unprot = Trade(
+            if known_positions is not None:
+                live_positions = list(known_positions)
+            else:
+                live_positions = self.terminal.get_open_positions() if live_mode else []
+            if live_mode and live_positions:
+                self.state.set_status("Duplicate prevented: position already open on Exness.")
+                self.journal.record("skip", reason="duplicate_open_position", side=side, open_count=len(live_positions))
+                return None
+
+            sig = (
+                side.strip().lower(),
+                round(float(tp), 2) if tp is not None else None,
+                round(float(sl), 2) if sl is not None else None,
+            )
+            now_mono = time.monotonic()
+            if self._last_click_sig == sig and (now_mono - self._last_click_mono) < self.duplicate_cooldown_s:
+                self.journal.record("skip", reason="duplicate_signal_cooldown", side=side)
+                return None
+
+            lots = self.state.current_lots()
+            if self.risk_gate is not None:
+                bal = self.terminal.get_balance()
+                eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
+                verdict = self.risk_gate.evaluate_entry(
+                    lots,
+                    live_positions,
+                    balance=bal,
+                    equity=eq,
+                    active_trade=self.active_trade,
+                )
+                self._sync_risk_state_to_panel()
+                if not verdict.allowed:
+                    self._fail(
+                        verdict.message,
+                        "Trade blocked by risk safety gate.",
+                        verdict.reason_code,
+                        side=side,
+                        volume=lots,
+                    )
+                    if self.risk_gate.is_locked:
+                        self.state.set_status(verdict.message, is_alert=True)
+                    return None
+
+            try:
+                self.terminal.set_volume(lots)
+            except (TerminalError, ControlNotFoundError) as exc:
+                self._fail(
+                    f"Volume set failed: {exc}",
+                    "Failed to set volume, trade cancelled.",
+                    "volume_failed",
+                    side=side,
+                    volume=lots,
+                )
+                return None
+
+            self._last_click_sig = sig
+            self._last_click_mono = time.monotonic()
+            try:
+                self.terminal.click_trade_button(side)
+            except (TerminalError, ControlNotFoundError) as exc:
+                self._last_click_sig = None
+                self._fail(
+                    f"Trade button click failed: {exc}",
+                    "Buy or Sell button not found, trade skipped.",
+                    "click_failed",
+                    side=side,
+                    volume=lots,
+                )
+                return None
+
+            entry = self._wait_for_entry(side, timeout_s=5.0)
+            if entry is None:
+                self._fail(
+                    "Entry price not confirmed - skipped without double click.",
+                    "Trade entry was not confirmed. Stopping to prevent duplicate orders.",
+                    "entry_unconfirmed",
+                    side=side,
+                    volume=lots,
+                )
+                return None
+
+            if tp is not None and sl is not None:
+                target_tp, target_sl = round(float(tp), 2), round(float(sl), 2)
+            else:
+                target_tp, target_sl = compute_tp_sl(side, entry, self.tp_distance, self.sl_distance)
+
+            try:
+                side_clean = side.strip().lower()
+                if side_clean == "buy" and (target_tp <= entry or target_sl >= entry):
+                    raise TerminalError(
+                        f"Slippage moved entry ({entry:.2f}) past TP/SL: TP={target_tp:.2f}, SL={target_sl:.2f}"
+                    )
+                if side_clean == "sell" and (target_tp >= entry or target_sl <= entry):
+                    raise TerminalError(
+                        f"Slippage moved entry ({entry:.2f}) past TP/SL: TP={target_tp:.2f}, SL={target_sl:.2f}"
+                    )
+
+                last_exc: Exception | None = None
+                attached = False
+                for attempt in range(2):
+                    try:
+                        self.terminal.set_tp_sl(target_tp, target_sl)
+                        if self._verify_broker_tpsl_attached():
+                            attached = True
+                            break
+                        last_exc = TerminalError("Broker row did not confirm TP and SL")
+                    except (TerminalError, ControlNotFoundError) as exc:
+                        last_exc = exc
+                    if attempt == 0 and self.tpsl_retry_pause_s > 0:
+                        time.sleep(self.tpsl_retry_pause_s)
+                if not attached:
+                    raise last_exc or TerminalError("TP/SL attachment could not be verified")
+            except (TerminalError, ControlNotFoundError):
+                self.state.set_status("DANGER: TP/SL failed to attach - emergency closing!", is_alert=True)
+                self.voice.say("Danger! TP and SL failed to attach. Attempting to close trade.")
+                self.journal.record(
+                    "error",
+                    reason="tp_sl_failed",
+                    side=side,
+                    entry=entry,
+                    tp=target_tp,
+                    sl=target_sl,
+                    volume=lots,
+                )
+                self.terminal.screenshot("error_tp_sl_failed.png")
+                if self.terminal.close_first_position():
+                    self._last_click_sig = None
+                    self.journal.record(
+                        "close",
+                        result="closed-unprotected",
+                        side=side,
+                        entry=entry,
+                        volume=lots,
+                    )
+                    self.state.set_status("Trade closed because TP/SL failed to attach.")
+                    return None
+
+                self.state.set_status("DANGER: Trade is open without TP/SL!", is_alert=True)
+                self.voice.say("Danger! Trade is open without TP and SL. Please close it manually.")
+                self.state.set_trade_info(f"DANGER {side.upper()} {lots:.2f} @ {entry:.2f} (No TP/SL)")
+                t_unprot = Trade(
+                    side=side,
+                    entry=entry,
+                    tp=target_tp,
+                    sl=target_sl,
+                    volume=lots,
+                    opened_at=datetime.now().isoformat(timespec="seconds"),
+                    trailing_on=False,
+                    status="unprotected",
+                )
+                self.active_trade = t_unprot
+                return t_unprot
+
+            entry_c_idx = self.candle_count_fn() if self.candle_count_fn is not None else 0
+            trade = Trade(
                 side=side,
                 entry=entry,
                 tp=target_tp,
@@ -235,41 +377,27 @@ class TradeEngine:
                 volume=lots,
                 opened_at=datetime.now().isoformat(timespec="seconds"),
                 trailing_on=False,
-                status="unprotected",
+                status="open",
+                swift_exit_candles=int(swift_exit_candles),
+                stagnation_exit_candles=int(stagnation_exit_candles),
+                entry_candle_idx=entry_c_idx,
             )
-            self.active_trade = t_unprot
-            return t_unprot
-
-        entry_c_idx = self.candle_count_fn() if self.candle_count_fn is not None else 0
-        trade = Trade(
-            side=side,
-            entry=entry,
-            tp=target_tp,
-            sl=target_sl,
-            volume=lots,
-            opened_at=datetime.now().isoformat(timespec="seconds"),
-            trailing_on=False,
-            status="open",
-            swift_exit_candles=int(swift_exit_candles),
-            stagnation_exit_candles=int(stagnation_exit_candles),
-            entry_candle_idx=entry_c_idx,
-        )
-        self.active_trade = trade
-        self.voice.say(f"{side} trade opened, {lots:.2f} lot. TP and SL attached.")
-        self.journal.record(
-            "open",
-            side=side,
-            entry=entry,
-            tp=target_tp,
-            sl=target_sl,
-            volume=lots,
-            reason=reason,
-        )
-        self.state.set_status(f"Trade open: {side.upper()} {lots:.2f} @ {entry:.2f}")
-        self.state.set_trade_info(
-            f"{side.upper()} {lots:.2f} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
-        )
-        return trade
+            self.active_trade = trade
+            self.voice.say(f"{side} trade opened, {lots:.2f} lot. TP and SL attached.")
+            self.journal.record(
+                "open",
+                side=side,
+                entry=entry,
+                tp=target_tp,
+                sl=target_sl,
+                volume=lots,
+                reason=reason,
+            )
+            self.state.set_status(f"Trade open: {side.upper()} {lots:.2f} @ {entry:.2f}")
+            self.state.set_trade_info(
+                f"{side.upper()} {lots:.2f} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
+            )
+            return trade
 
     def _sleep_interruptible(self, seconds: float) -> None:
         end = time.monotonic() + max(0.0, seconds)
@@ -280,6 +408,20 @@ class TradeEngine:
         trade.status = status
         if self.active_trade is trade:
             self.active_trade = None
+        self._last_click_sig = None
+        if self.risk_gate is not None:
+            bal = self.terminal.get_balance()
+            eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
+            self.risk_gate.record_closed_trade(
+                side=trade.side,
+                entry=trade.entry,
+                close_price=price,
+                volume=trade.volume,
+                result=status,
+                balance=bal,
+                equity=eq,
+            )
+            self._sync_risk_state_to_panel()
         self.journal.record(
             "close",
             result=status,
@@ -302,44 +444,102 @@ class TradeEngine:
             self.voice.say(f"Trade closed: {reason}")
         return status
 
-    def _try_trailing(self, trade: Trade, price: float, fail_state: dict[str, Any]) -> None:
-        pct = profit_pct_of_target(trade.side, trade.entry, trade.tp, price)
+    def _apply_sl_with_confirm(
+        self,
+        trade: Trade,
+        new_sl: float,
+        price: float,
+        fail_state: dict[str, Any],
+        *,
+        kind: str,
+        tag: str,
+        success_voice: str,
+        log_label: str,
+        current_positions: list[dict[str, Any]] | None = None,
+    ) -> None:
         now_mono = time.monotonic()
+        improves = (new_sl > trade.sl) if trade.side == "buy" else (new_sl < trade.sl)
+        if not improves:
+            return
+        if fail_state["count"] >= 3 and (now_mono - fail_state["last_fail"]) < 30.0:
+            return
+        try:
+            self.terminal.modify_position_sl(new_sl)
+            confirmed = self._verify_broker_sl(new_sl, current_positions=current_positions)
+            if not confirmed:
+                if self.tpsl_retry_pause_s > 0:
+                    time.sleep(min(0.2, self.tpsl_retry_pause_s))
+                self.terminal.modify_position_sl(new_sl)
+                confirmed = self._verify_broker_sl(new_sl, current_positions=current_positions)
+            if not confirmed:
+                fail_state["count"] += 1
+                fail_state["last_fail"] = now_mono
+                self.journal.record(
+                    "error",
+                    reason=f"{kind}_sl_unconfirmed",
+                    side=trade.side,
+                    requested_sl=new_sl,
+                    current_sl=trade.sl,
+                    price=price,
+                )
+                self.state.set_status(
+                    f"ALERT: {log_label} SL {new_sl:.2f} NOT confirmed on Exness! Verify manually.",
+                    is_alert=True,
+                )
+                self.voice.say(f"Warning! {log_label} stop loss update was not confirmed on broker terminal.")
+                return
+
+            old_sl = trade.sl
+            trade.sl = new_sl
+            first_time = (not trade.trailing_on) if kind == "trail" else (not trade.breakeven_on)
+            trade.breakeven_on = True
+            if kind == "trail":
+                trade.trailing_on = True
+            fail_state["count"] = 0
+            self.state.set_trade_info(
+                f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f} ({tag})"
+            )
+            self.journal.record(
+                kind,
+                side=trade.side,
+                old_sl=old_sl,
+                new_sl=new_sl,
+                price=price,
+                confirmed=True,
+            )
+            if first_time and success_voice:
+                self.voice.say(success_voice)
+        except (TerminalError, ControlNotFoundError) as exc:
+            fail_state["count"] += 1
+            fail_state["last_fail"] = now_mono
+            print(f"[{log_label} warning] Could not move SL (keeping {trade.sl}): {exc}")
+            if fail_state["count"] == 1 and kind == "trail":
+                self.voice.say("Trailing SL update failed, keeping previous stop loss.")
+
+    def _try_trailing(
+        self,
+        trade: Trade,
+        price: float,
+        fail_state: dict[str, Any],
+        *,
+        current_positions: list[dict[str, Any]] | None = None,
+    ) -> None:
+        pct = profit_pct_of_target(trade.side, trade.entry, trade.tp, price)
 
         # 50%+ TP -> Trailing Profit Lock (always prioritized over breakeven)
         if pct >= self.trailing_trigger_pct:
             lock_price = trailing_lock_price(trade.side, trade.entry, trade.tp, self.trailing_lock_pct)
-            improves = (lock_price > trade.sl) if trade.side == "buy" else (lock_price < trade.sl)
-            if not improves:
-                return
-            if fail_state["count"] >= 3 and (now_mono - fail_state["last_fail"]) < 30.0:
-                return
-            try:
-                self.terminal.modify_position_sl(lock_price)
-                old_sl = trade.sl
-                trade.sl = lock_price
-                first_time = not trade.trailing_on
-                trade.trailing_on = True
-                trade.breakeven_on = True
-                fail_state["count"] = 0
-                self.state.set_trade_info(
-                    f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f} (Trail)"
-                )
-                self.journal.record(
-                    "trail",
-                    side=trade.side,
-                    old_sl=old_sl,
-                    new_sl=lock_price,
-                    price=price,
-                )
-                if first_time:
-                    self.voice.say("Trailing activated. Thirty percent profit locked.")
-            except (TerminalError, ControlNotFoundError) as exc:
-                fail_state["count"] += 1
-                fail_state["last_fail"] = now_mono
-                print(f"[Trailing warning] Could not move SL (keeping {trade.sl}): {exc}")
-                if fail_state["count"] == 1:
-                    self.voice.say("Trailing SL update failed, keeping previous stop loss.")
+            self._apply_sl_with_confirm(
+                trade,
+                lock_price,
+                price,
+                fail_state,
+                kind="trail",
+                tag="Trail",
+                success_voice="Trailing activated. Thirty percent profit locked.",
+                log_label="Trailing",
+                current_positions=current_positions,
+            )
             return
 
         # Strict TP/SL fidelity: only the pre-approved 50-60% trailing rule moves SL automatically;
@@ -358,32 +558,115 @@ class TradeEngine:
                 trade.entry + self.breakeven_offset if trade.side == "buy" else trade.entry - self.breakeven_offset,
                 2,
             )
-            improves = (be_price > trade.sl) if trade.side == "buy" else (be_price < trade.sl)
-            if not improves:
-                return
-            if fail_state["count"] >= 3 and (now_mono - fail_state["last_fail"]) < 30.0:
-                return
+            self._apply_sl_with_confirm(
+                trade,
+                be_price,
+                price,
+                fail_state,
+                kind="breakeven",
+                tag="BE",
+                success_voice="Cost-to-cost breakeven protection active.",
+                log_label="Breakeven",
+                current_positions=current_positions,
+            )
+
+    def reconcile_positions(self) -> Trade | None:
+        """
+        Reconciles local active_trade against Exness open positions after startup or reconnect.
+        Never duplicates trades; recovers unprotected positions with alert/TP-SL check.
+        """
+        positions = self.terminal.get_open_positions()
+        if not positions:
+            if self.active_trade is not None:
+                last_p = self.terminal.get_mid_price()
+                status, reason = self._classify_live_close(self.active_trade, last_p)
+                self._close(self.active_trade, status, f"{reason} (reconciled)", last_p)
+                self.journal.record("reconcile", action="cleared_closed", status=status)
+            return None
+
+        pos = positions[0]
+        raw_side = str(pos.get("side") or "").strip().lower()
+        side = raw_side if raw_side in ("buy", "sell") else (
+            self.active_trade.side if self.active_trade is not None else "buy"
+        )
+        entry: float | None = None
+        for num in pos.get("numbers", []):
             try:
-                self.terminal.modify_position_sl(be_price)
-                old_sl = trade.sl
-                trade.sl = be_price
-                trade.breakeven_on = True
-                fail_state["count"] = 0
-                self.state.set_trade_info(
-                    f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f} (BE)"
-                )
-                self.journal.record(
-                    "breakeven",
-                    side=trade.side,
-                    old_sl=old_sl,
-                    new_sl=be_price,
-                    price=price,
-                )
-                self.voice.say("Cost-to-cost breakeven protection active.")
-            except (TerminalError, ControlNotFoundError) as exc:
-                fail_state["count"] += 1
-                fail_state["last_fail"] = now_mono
-                print(f"[Breakeven warning] Could not move SL (keeping {trade.sl}): {exc}")
+                val = float(num)
+                if GOLD_MIN_PRICE <= val <= GOLD_MAX_PRICE:
+                    entry = val
+                    break
+            except (TypeError, ValueError):
+                pass
+        if entry is None and self.active_trade is not None:
+            entry = self.active_trade.entry
+        if entry is None:
+            entry = self.terminal.get_mid_price()
+        if entry is None:
+            return self.active_trade
+
+        vol_val = pos.get("volume")
+        volume = float(vol_val) if vol_val is not None else (
+            self.active_trade.volume if self.active_trade is not None else self.state.current_lots()
+        )
+        tp_val = pos.get("tp_price")
+        sl_val = pos.get("sl_price")
+
+        if self.active_trade is not None:
+            if tp_val is not None:
+                self.active_trade.tp = round(float(tp_val), 2)
+            if sl_val is not None:
+                self.active_trade.sl = round(float(sl_val), 2)
+            self.state.set_trade_info(
+                f"{self.active_trade.side.upper()} {self.active_trade.volume:.2f} | "
+                f"Entry {self.active_trade.entry:.2f} | TP {self.active_trade.tp:.2f} | SL {self.active_trade.sl:.2f}"
+            )
+            self.journal.record(
+                "reconcile",
+                action="synced",
+                side=self.active_trade.side,
+                entry=self.active_trade.entry,
+                tp=self.active_trade.tp,
+                sl=self.active_trade.sl,
+            )
+            return self.active_trade
+
+        def_tp, def_sl = compute_tp_sl(side, float(entry), self.tp_distance, self.sl_distance)
+        target_tp = round(float(tp_val), 2) if tp_val is not None else def_tp
+        target_sl = round(float(sl_val), 2) if sl_val is not None else def_sl
+        status = "open"
+        if tp_val is None or sl_val is None:
+            try:
+                self.terminal.set_tp_sl(target_tp, target_sl)
+            except (TerminalError, ControlNotFoundError):
+                status = "unprotected"
+                self.state.set_status("DANGER: Reconciled trade missing TP/SL!", is_alert=True)
+                self.voice.say("Danger! Reconciled open trade is missing stop loss or take profit.")
+
+        recovered = Trade(
+            side=side,
+            entry=round(float(entry), 2),
+            tp=target_tp,
+            sl=target_sl,
+            volume=round(volume, 2),
+            opened_at=datetime.now().isoformat(timespec="seconds"),
+            status=status,
+        )
+        self.active_trade = recovered
+        self.state.set_trade_info(
+            f"{recovered.side.upper()} {recovered.volume:.2f} | Entry {recovered.entry:.2f} | "
+            f"TP {recovered.tp:.2f} | SL {recovered.sl:.2f}"
+        )
+        self.journal.record(
+            "reconcile",
+            action="recovered",
+            side=recovered.side,
+            entry=recovered.entry,
+            tp=recovered.tp,
+            sl=recovered.sl,
+            status=status,
+        )
+        return recovered
 
     def _classify_live_close(self, trade: Trade, last_price: float | None) -> tuple[str, str]:
         if last_price is None:
@@ -476,20 +759,44 @@ class TradeEngine:
                         pass
 
             if live_mode:
-                if not self.terminal.get_open_positions():
+                live_pos = self.terminal.get_open_positions()
+                if not live_pos:
                     status, reason = self._classify_live_close(trade, last_price)
                     return self._close(trade, status, reason, last_price)
+                if self.risk_gate is not None:
+                    bal = self.terminal.get_balance()
+                    eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
+                    self.risk_gate.update_account(
+                        balance=bal,
+                        equity=eq,
+                        open_positions=live_pos,
+                        active_trade=trade,
+                        live_price=price,
+                    )
+                    self._sync_risk_state_to_panel()
                 swift_res = self._check_swift_candle_exit(trade, price)
                 if swift_res is not None:
                     return swift_res
                 if price is not None:
-                    self._try_trailing(trade, price, trail_fail_state)
+                    self._try_trailing(trade, price, trail_fail_state, current_positions=live_pos)
                 self._sleep_interruptible(self.poll_seconds)
                 continue
 
             if price is None:
                 self._sleep_interruptible(self.poll_seconds)
                 continue
+
+            if self.risk_gate is not None:
+                bal = self.terminal.get_balance()
+                eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
+                self.risk_gate.update_account(
+                    balance=bal,
+                    equity=eq,
+                    open_positions=[],
+                    active_trade=trade,
+                    live_price=price,
+                )
+                self._sync_risk_state_to_panel()
 
             swift_res = self._check_swift_candle_exit(trade, price)
             if swift_res is not None:

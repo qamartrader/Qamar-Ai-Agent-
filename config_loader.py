@@ -68,6 +68,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "post_loss_action": "none",
         "balance_point": None,
+        "daily_loss_limit_pct": 3.0,
+        "equity_drawdown_lock_pct": 5.0,
+        "daily_reset_timezone": "Asia/Karachi",
+        "daily_reset_hour": 0,
+        "max_consecutive_losses": 0,
+        "max_open_positions": 1,
+        "max_total_exposure_lots": 0.05,
+        "commission_per_lot": 0.0,
+        "state_file": "risk_state.json",
     },
     "news_filter": {
         "enabled": True,
@@ -203,12 +212,27 @@ def _validate_config(cfg: dict[str, Any]) -> None:
     if float(trading.get("max_spread", 0)) < 0:
         raise ValueError("Config error: trading.max_spread cannot be negative.")
 
-    lots = cfg.get("risk", {}).get("lots", {})
+    risk_cfg = cfg.get("risk", {})
+    lots = risk_cfg.get("lots", {})
     if not isinstance(lots, dict) or not lots:
         raise ValueError("Config error: risk.lots cannot be empty.")
     for name, val in lots.items():
         if float(val) <= 0:
             raise ValueError(f"Config error: risk.lots.{name} must be greater than 0.")
+    if float(risk_cfg.get("daily_loss_limit_pct", 3.0)) < 0:
+        raise ValueError("Config error: risk.daily_loss_limit_pct cannot be negative.")
+    if float(risk_cfg.get("equity_drawdown_lock_pct", 5.0)) < 0:
+        raise ValueError("Config error: risk.equity_drawdown_lock_pct cannot be negative.")
+    if not (0 <= int(risk_cfg.get("daily_reset_hour", 0)) <= 23):
+        raise ValueError("Config error: risk.daily_reset_hour must be between 0 and 23.")
+    if int(risk_cfg.get("max_consecutive_losses", 0)) < 0:
+        raise ValueError("Config error: risk.max_consecutive_losses cannot be negative.")
+    if int(risk_cfg.get("max_open_positions", 1)) < 1:
+        raise ValueError("Config error: risk.max_open_positions must be at least 1.")
+    if float(risk_cfg.get("max_total_exposure_lots", 0.05)) < 0:
+        raise ValueError("Config error: risk.max_total_exposure_lots cannot be negative.")
+    if float(risk_cfg.get("commission_per_lot", 0.0)) < 0:
+        raise ValueError("Config error: risk.commission_per_lot cannot be negative.")
 
     strat = cfg.get("strategy", {})
     if int(strat.get("min_level_candles", 2)) < 2:
@@ -283,3 +307,52 @@ def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
     merged = _merge(DEFAULT_CONFIG, loaded)
     _validate_config(merged)
     return merged
+
+
+def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:
+    """Updates configurable risk values inside config.yaml while preserving comments."""
+    import re
+
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        return
+    raw_lines = cfg_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_risk = False
+    risk_end_idx = len(raw_lines)
+    updated_keys: set[str] = set()
+
+    def _fmt_val(val: Any) -> str:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, str):
+            return f'"{val}"'
+        return str(val)
+
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0 and stripped.endswith(":"):
+            if stripped == "risk:":
+                in_risk = True
+                continue
+            if in_risk:
+                risk_end_idx = idx
+                break
+        elif in_risk:
+            m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
+            if m and m.group(2) in updates:
+                k = m.group(2)
+                updated_keys.add(k)
+                eol = "\r\n" if line.endswith("\r\n") else "\n"
+                comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
+                raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{eol}"
+
+    missing = [(k, v) for k, v in updates.items() if k not in updated_keys]
+    if missing:
+        eol = "\r\n" if (raw_lines and raw_lines[0].endswith("\r\n")) else "\n"
+        insert_lines = [f"  {k}: {_fmt_val(v)}{eol}" for k, v in missing]
+        raw_lines[risk_end_idx:risk_end_idx] = insert_lines
+
+    cfg_path.write_text("".join(raw_lines), encoding="utf-8")

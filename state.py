@@ -44,6 +44,12 @@ class AgentState:
         self._last_message: str = self._status
         self._is_alert: bool = False
         self._trade_info: str = "No open trade"
+        self._risk_locked: bool = False
+        self._risk_lock_reason: str = ""
+        self._risk_summary: str = (
+            f"Risk Gate: Daily {float(risk_cfg.get('daily_loss_limit_pct', 3.0)):.1f}% | "
+            f"DD {float(risk_cfg.get('equity_drawdown_lock_pct', 5.0)):.1f}%"
+        )
 
     def risk_level(self) -> str:
         with self._lock:
@@ -170,3 +176,31 @@ class AgentState:
     def set_trade_info(self, text: str) -> None:
         with self._lock:
             self._trade_info = str(text)
+
+    @property
+    def risk_locked(self) -> bool:
+        with self._lock:
+            return self._risk_locked
+
+    @property
+    def risk_lock_reason(self) -> str:
+        with self._lock:
+            return self._risk_lock_reason
+
+    @property
+    def risk_summary(self) -> str:
+        with self._lock:
+            return self._risk_summary
+
+    def set_risk_status(
+        self,
+        *,
+        locked: bool,
+        reason: str = "",
+        summary: str = "",
+    ) -> None:
+        with self._lock:
+            self._risk_locked = bool(locked)
+            self._risk_lock_reason = str(reason or "")
+            if summary:
+                self._risk_summary = str(summary)

@@ -94,8 +94,12 @@ def mask_api_key(api_key: str) -> str:
     return f"***...{cleaned[-4:]}"
 
 
+class InvalidAIDecisionError(ValueError):
+    """Raised when AI returns invalid or unparseable JSON."""
+
+
 def parse_ai_decision(raw_text: str) -> AIDecision:
-    """Extracts a validated JSON trading decision from raw LLM output."""
+    """Extracts a strictly validated JSON trading decision from raw LLM output."""
     text = re.sub(r"<think>.*?</think>", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE).strip()
     if "```" in text:
         text = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
@@ -103,17 +107,28 @@ def parse_ai_decision(raw_text: str) -> AIDecision:
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        raise ValueError("AI reply did not contain JSON.")
-
-    data = json.loads(text[start : end + 1])
-    raw_action = str(data.get("action", "WAIT")).strip().upper()
-    if raw_action not in ("APPROVE", "BUY", "SELL", "WAIT"):
-        raw_action = "WAIT"
+        raise InvalidAIDecisionError("AI reply did not contain JSON.")
 
     try:
-        conf = int(round(float(data.get("confidence", 0))))
-    except (TypeError, ValueError):
-        conf = 0
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise InvalidAIDecisionError(f"Invalid AI JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise InvalidAIDecisionError("AI JSON root must be an object.")
+    if "action" not in data:
+        raise InvalidAIDecisionError("AI JSON missing 'action' field.")
+
+    raw_action = str(data.get("action", "")).strip().upper()
+    if raw_action not in ("APPROVE", "BUY", "SELL", "WAIT"):
+        raise InvalidAIDecisionError(f"Invalid AI action: {raw_action!r}")
+
+    if "confidence" not in data or data.get("confidence") is None:
+        raise InvalidAIDecisionError("AI JSON missing 'confidence' field.")
+    try:
+        conf = int(round(float(data.get("confidence"))))
+    except (TypeError, ValueError) as exc:
+        raise InvalidAIDecisionError("Invalid AI confidence value.") from exc
     conf = max(0, min(100, conf))
 
     def _opt_float(val: Any) -> float | None:
@@ -369,6 +384,10 @@ class AIAdvisor:
           - If candidate_signal exists: Qamar AI confirms or vetoes it.
           - If candidate_signal is None & allow_autonomous_entries=True: evaluates M1/M5/M15/M30/1H snapshots.
         """
+        if live_price is None or live_price <= 0:
+            self.last_summary = "Missing live price"
+            return None, {"status": "wait", "reason": "missing-market-data"}
+
         if not self.has_api_key():
             self.last_summary = "Qamar AI key missing"
             meta = {"status": "no-key", "reason": "Qamar AI key missing"}
@@ -411,6 +430,10 @@ class AIAdvisor:
         )
         try:
             decision = self.consult(snapshot)
+        except InvalidAIDecisionError as exc:
+            self.last_error = str(exc)
+            self.last_summary = "Qamar AI invalid JSON rejected"
+            return None, {"status": "invalid-json", "reason": str(exc)}
         except Exception as exc:
             self.last_error = str(exc)
             self.last_summary = f"Qamar AI offline ({type(exc).__name__})"

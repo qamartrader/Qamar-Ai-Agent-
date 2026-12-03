@@ -14,9 +14,10 @@ import traceback
 from typing import Any
 
 from ai_advisor import AIAdvisor
-from config_loader import load_config
+from config_loader import load_config, save_risk_settings
 from journal import Journal
 from news_filter import NewsFilter
+from risk_gate import DecisionController, RiskGate
 from risk_panel import RiskPanel
 from state import AgentState
 from strategy import (
@@ -134,7 +135,8 @@ class Agent:
         *,
         cache_path: str | Path | None = None,
     ) -> None:
-        self.config = load_config(config_path)
+        self._config_path = Path(config_path)
+        self.config = load_config(self._config_path)
         self.state = AgentState(self.config)
         self.voice = Voice(self.config, self.state)
         self.journal = Journal(PROJECT_ROOT / "trades_log.jsonl")
@@ -142,6 +144,8 @@ class Agent:
         self.ai = AIAdvisor(self.config, project_root=PROJECT_ROOT)
         self.terminal = ExnessTerminal(self.config)
         self.strategy = build_strategy(self.config, cache_path=cache_path)
+        self.risk_gate = RiskGate(self.config, project_root=PROJECT_ROOT)
+        self.decision_ctrl = DecisionController(self.config, self.risk_gate, self.journal)
         self.engine = TradeEngine(
             self.config,
             self.state,
@@ -150,6 +154,7 @@ class Agent:
             self.voice,
             on_price=self.strategy.on_price,
             candle_count_fn=lambda: len(self.strategy.builder.candles),
+            risk_gate=self.risk_gate,
         )
 
         self._lock_path = PROJECT_ROOT / LOCK_FILE
@@ -160,11 +165,13 @@ class Agent:
         self._news_announced = False
         self._balance_announced = False
         self._open_pos_announced = False
+        self._risk_lock_announced = False
         self._last_heartbeat = 0.0
         self._last_spread: float | None = None
         self._last_signal_info: dict[str, Any] | None = None
         self._last_positions: list[dict[str, Any]] = []
         self._last_candle_count: int = len(self.strategy.builder.candles)
+        self._sync_risk_state()
         if hasattr(self.voice, "set_state_provider"):
             self.voice.set_state_provider(self._build_voice_state)
         if hasattr(self.voice, "set_trade_engine"):
@@ -277,9 +284,58 @@ class Agent:
             "next_news": next_news,
             "open_trade": open_trade_dict,
             "last_signal": self._last_signal_info,
+            "risk": self.risk_gate.status_snapshot(),
             "agent_status": self.state.status,
             "running": self.state.running,
         }
+
+    def _sync_risk_state(self) -> dict[str, Any]:
+        snap = self.risk_gate.status_snapshot()
+        self.state.set_risk_status(
+            locked=bool(snap["locked"]),
+            reason=str(snap["lock_reason"]),
+            summary=str(snap["summary"]),
+        )
+        return snap
+
+    def _safe_terminal_account(self) -> tuple[float | None, float | None]:
+        bal: float | None = None
+        eq: float | None = None
+        try:
+            bal = self.terminal.get_balance()
+        except Exception:
+            bal = None
+        try:
+            eq_fn = getattr(self.terminal, "get_equity", None)
+            eq = eq_fn() if callable(eq_fn) else bal
+        except Exception:
+            eq = bal
+        return bal, eq
+
+    def on_risk_reset(self) -> None:
+        """Manual Reset callback from panel button (only way to clear a safety lock)."""
+        bal, eq = self._safe_terminal_account()
+        self.risk_gate.manual_reset(current_equity=eq, current_balance=bal)
+        self._risk_lock_announced = False
+        self._sync_risk_state()
+        self.journal.record("risk_reset", equity=eq, balance=bal)
+        strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
+        if self.state.running:
+            self.state.set_status(f"Risk reset - running {strat_name} (XAU/USD)", is_alert=False)
+        else:
+            self.state.set_status("Risk lock reset manually - Press START", is_alert=False)
+        self.voice.say("Risk limit reset manually.")
+
+    def on_risk_limits_save(self, updates: dict[str, Any]) -> None:
+        """Updates configurable risk limits live and persists them to config.yaml."""
+        self.config.setdefault("risk", {}).update(updates)
+        self.risk_gate.update_limits(**updates)
+        self._sync_risk_state()
+        try:
+            save_risk_settings(self._config_path, updates)
+        except Exception as exc:
+            print(f"[Config warning] Could not save risk settings: {exc}")
+        self.journal.record("risk_config_updated", **{k: v for k, v in updates.items()})
 
     def on_start(self) -> None:
         if self.state.running or (self._worker_thread is not None and self._worker_thread.is_alive()):
@@ -371,6 +427,8 @@ class Agent:
             on_ptt_start=getattr(self.voice, "start_push_to_talk", None),
             on_ptt_stop=getattr(self.voice, "stop_push_to_talk", None),
             get_chat_history=getattr(self.voice, "get_chat_history", None),
+            on_risk_reset=self.on_risk_reset,
+            on_risk_limits_save=self.on_risk_limits_save,
         )
         self._panel = panel
         if hasattr(self.voice, "add_chat_listener"):
@@ -478,6 +536,19 @@ class Agent:
                 self.voice.say(str(exc))
                 return
 
+            try:
+                self.engine.reconcile_positions()
+                bal, eq = self._safe_terminal_account()
+                self.risk_gate.update_account(
+                    balance=bal,
+                    equity=eq,
+                    open_positions=self.terminal.get_open_positions(),
+                    active_trade=self.engine.active_trade,
+                )
+                self._sync_risk_state()
+            except Exception as rec_exc:
+                print(f"[Reconcile startup warning] {rec_exc}")
+
             strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
             self.state.set_status(f"Running - {strat_name} (XAU/USD)")
             if hasattr(self.voice, "start_call"):
@@ -503,6 +574,18 @@ class Agent:
             self.voice.say("Terminal connection lost, attempting to reconnect.")
             try:
                 self.terminal.reconnect()
+                try:
+                    self.engine.reconcile_positions()
+                    bal, eq = self._safe_terminal_account()
+                    self.risk_gate.update_account(
+                        balance=bal,
+                        equity=eq,
+                        open_positions=self.terminal.get_open_positions(),
+                        active_trade=self.engine.active_trade,
+                    )
+                    self._sync_risk_state()
+                except Exception as rec_exc:
+                    print(f"[Reconcile reconnect warning] {rec_exc}")
                 strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
                 self.state.set_status(f"Reconnected - {strat_name} (XAU/USD)")
                 return True
@@ -550,6 +633,16 @@ class Agent:
 
                 positions = self.terminal.get_open_positions()
                 self._last_positions = list(positions or [])
+                bal, eq = self._safe_terminal_account()
+                snap = self.risk_gate.update_account(
+                    balance=bal,
+                    equity=eq,
+                    open_positions=positions,
+                    active_trade=self.engine.active_trade,
+                    live_price=mid_price,
+                )
+                self._sync_risk_state()
+
                 if positions:
                     missing_tp_sl = any(
                         p.get("has_tp") is False or p.get("has_sl") is False for p in positions
@@ -566,6 +659,17 @@ class Agent:
                     continue
                 self._open_pos_announced = False
 
+                if self.risk_gate.is_locked:
+                    lock_msg = f"{snap['lock_reason']} - press Reset on panel to resume"
+                    self.state.set_status(lock_msg, is_alert=True)
+                    if not self._risk_lock_announced:
+                        self.decision_ctrl._log_decision("VETO", "risk_lock", snap["lock_reason"])
+                        self.voice.say("Safety risk limit reached. New trades locked until manual Reset.")
+                        self._risk_lock_announced = True
+                    self._sleep_poll(poll_s)
+                    continue
+                self._risk_lock_announced = False
+
                 self.news.maybe_refresh()
                 if self.state.news_filter_on:
                     blocked, resume_at, title = self.news.check()
@@ -573,6 +677,7 @@ class Agent:
                         resume_str = resume_at.strftime("%H:%M") if resume_at else "later"
                         msg = f"Paused for news ({title}), resumes at {resume_str}"
                         self.state.set_status(msg)
+                        self.decision_ctrl._log_decision("WAIT", "news", msg)
                         if not self._news_announced:
                             self.voice.say(f"Trading paused due to high impact news, resuming at {resume_str}")
                             self._news_announced = True
@@ -586,6 +691,7 @@ class Agent:
                     msg = "Balance is below balance point - new trades paused."
                     self.state.set_status(msg)
                     if not self._balance_announced:
+                        self.decision_ctrl._log_decision("VETO", "balance_point", msg)
                         self.voice.say(msg)
                         self._balance_announced = True
                     self._sleep_poll(poll_s)
@@ -594,6 +700,7 @@ class Agent:
 
                 if mid_price is None:
                     self.state.set_status("Waiting for live price...")
+                    self.decision_ctrl._log_decision("WAIT", "missing_data", "Waiting for live price")
                     self._sleep_poll(poll_s)
                     continue
 
@@ -601,19 +708,49 @@ class Agent:
                 spread = spread_fn() if callable(spread_fn) else None
                 self._last_spread = spread
                 max_spread = float(trading.get("max_spread", 0.0) or 0.0)
-                if max_spread > 0 and spread is not None and spread > max_spread:
-                    self.state.set_status(
-                        f"Paused - high spread ({spread:.2f} > {max_spread:.2f})"
-                    )
+                comm_pts = round(self.risk_gate.commission_per_lot / 100.0, 4)
+                eff_spread = (float(spread) + comm_pts) if spread is not None else None
+                if max_spread > 0 and eff_spread is not None and eff_spread > max_spread:
+                    msg = f"Paused - high spread ({eff_spread:.2f} > {max_spread:.2f})"
+                    self.state.set_status(msg)
+                    self.decision_ctrl._log_decision("WAIT", "high_spread", msg, spread=spread)
                     self._sleep_poll(poll_s)
                     continue
 
-                signal_obj, reason = decide_entry(self.config, self.strategy, mid_price)
+                candidate_signal, reason = decide_entry(self.config, self.strategy, mid_price)
+                ai_signal = candidate_signal
+                ai_meta: dict[str, Any] | None = None
                 if self.state.ai_on:
-                    signal_obj, ai_meta = self.ai.evaluate(
-                        self.strategy, mid_price, signal_obj, spread=spread
+                    ai_signal, ai_meta = self.ai.evaluate(
+                        self.strategy, mid_price, candidate_signal, spread=spread
                     )
-                    if ai_meta.get("status") == "vetoed":
+
+                outcome = self.decision_ctrl.evaluate_candidate(
+                    live_price=mid_price,
+                    candles_count=len(self.strategy.builder.candles),
+                    spread=spread,
+                    news_blocked=False,
+                    candidate_signal=candidate_signal,
+                    ai_enabled=self.state.ai_on,
+                    ai_meta=ai_meta,
+                    ai_signal=ai_signal,
+                    proposed_lots=self.state.current_lots(),
+                    open_positions=positions,
+                    balance=bal,
+                    equity=eq,
+                    active_trade=self.engine.active_trade,
+                )
+
+                if not outcome.approved or outcome.signal is None:
+                    if outcome.reason_code == "invalid_ai_json":
+                        self.journal.record(
+                            "ai_veto",
+                            confidence=(ai_meta or {}).get("confidence"),
+                            reason="invalid-json",
+                            price=mid_price,
+                        )
+                        self.state.set_status("Qamar AI invalid JSON rejected - WAIT")
+                    elif ai_meta and str(ai_meta.get("status", "")).lower() == "vetoed":
                         self.journal.record(
                             "ai_veto",
                             confidence=ai_meta.get("confidence"),
@@ -623,20 +760,25 @@ class Agent:
                         self.state.set_status(
                             f"Qamar AI veto ({ai_meta.get('confidence')}%) - {ai_meta.get('reason')}"
                         )
-                        self._sleep_poll(poll_s)
-                        continue
-                    if signal_obj is not None:
-                        reason = signal_obj.reason
-
-                if signal_obj is None:
-                    ai_tag = (
-                        f" | {self.ai.last_summary}"
-                        if self.state.ai_on and self.ai.last_summary != "AI idle"
-                        else ""
-                    )
-                    self.state.set_status(f"Scanning ({self.strategy.summary_text()}{ai_tag})")
+                    elif outcome.decision == "VETO":
+                        self._sync_risk_state()
+                        self.state.set_status(outcome.message, is_alert=self.risk_gate.is_locked)
+                    elif ai_meta and str(ai_meta.get("status", "")).lower() == "wait":
+                        self.state.set_status(
+                            f"Qamar AI WAIT ({ai_meta.get('confidence')}%) - {ai_meta.get('reason')}"
+                        )
+                    else:
+                        ai_tag = (
+                            f" | {self.ai.last_summary}"
+                            if self.state.ai_on and self.ai.last_summary != "AI idle"
+                            else ""
+                        )
+                        self.state.set_status(f"Scanning ({self.strategy.summary_text()}{ai_tag})")
                     self._sleep_poll(poll_s)
                     continue
+
+                signal_obj = outcome.signal
+                reason = signal_obj.reason
 
                 self._last_signal_info = {
                     "side": signal_obj.side,
@@ -667,12 +809,14 @@ class Agent:
                     sl=signal_obj.sl,
                     swift_exit_candles=signal_obj.swift_exit_candles,
                     stagnation_exit_candles=signal_obj.stagnation_exit_candles,
+                    known_positions=positions,
                 )
                 if trade is not None:
                     result = self.engine.monitor_trade(trade)
                     if self.state.stop_requested:
                         break
                     self.engine.on_trade_closed(result)
+                    self._sync_risk_state()
                     self.state.set_status(
                         f"Trade closed ({result}) - re-analyzing market in {int(cooldown_s)}s"
                     )

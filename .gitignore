@@ -2,6 +2,7 @@
 ai_key.txt
 qamar-browser/
 user_settings.json
+risk_state.json
 *.key
 
 # Virtual environment & caches

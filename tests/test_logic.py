@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -27,6 +28,7 @@ from strategy import (  # noqa: E402
     DualZone,
     LiquidityTrapStrategy,
     SameLevelStrategy,
+    TrapSignal,
     WickTrendline,
     aggregate_candles,
     build_strategy,
@@ -354,7 +356,13 @@ def test_config_matches_section_6() -> None:
     assert cfg["risk"]["lots"] == {"Normal": 0.01, "Medium": 0.02, "High": 0.03, "Low": 0.01}
     assert cfg["risk"]["post_loss_action"] == "none"
     assert cfg["risk"]["balance_point"] is None
-    assert "daily_loss_limit" not in cfg["risk"]
+    assert cfg["risk"]["daily_loss_limit_pct"] == 3.0
+    assert cfg["risk"]["equity_drawdown_lock_pct"] == 5.0
+    assert cfg["risk"]["daily_reset_timezone"] == "Asia/Karachi"
+    assert cfg["risk"]["daily_reset_hour"] == 0
+    assert cfg["risk"]["max_consecutive_losses"] == 0
+    assert cfg["risk"]["max_open_positions"] == 1
+    assert cfg["risk"]["max_total_exposure_lots"] == 0.05
     assert cfg["news_filter"]["minutes_before"] == 15
     assert cfg["news_filter"]["minutes_after"] == 30
     assert cfg["news_filter"]["currencies"] == ["USD"]
@@ -717,7 +725,8 @@ def test_engine_open_trade_uses_strategy_tp_sl_and_slippage_guard() -> None:
         assert trade.tp == 3632.00 and trade.sl == 3620.00
         assert term.tp_sl_calls == [(3632.00, 3620.00)]
 
-        # Slippage past strategy TP triggers protective close
+        # Slippage past strategy TP triggers protective close after previous trade closes
+        engine._close(trade, "closed-tp", "done")
         term.positions = [{"raw": "XAU/USD Buy 0.01 3,633.00", "numbers": [0.01, 3633.00]}]
         bad_trade = engine.open_trade("buy", reason="same-level", tp=3632.00, sl=3620.00)
         assert bad_trade is None
@@ -3133,6 +3142,424 @@ def test_chat_and_voice_unified_single_conversation() -> None:
             assert any("3640" in ch for ch in spoken_chunks)
         finally:
             eng.stop()
+
+
+def test_risk_gate_daily_loss_floating_karachi_reset_and_caps() -> None:
+    """Unit test: daily realized+floating loss, Karachi midnight reset rule, exposure & consecutive losses."""
+    from zoneinfo import ZoneInfo
+    from risk_gate import RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["risk"]["daily_loss_limit_pct"] = 3.0
+        cfg["risk"]["equity_drawdown_lock_pct"] = 5.0
+        cfg["risk"]["max_consecutive_losses"] = 2
+        cfg["risk"]["max_open_positions"] = 1
+        cfg["risk"]["max_total_exposure_lots"] = 0.03
+        sf = Path(tmp) / "risk_state.json"
+
+        pkt = ZoneInfo("Asia/Karachi")
+        t1 = datetime(2026, 12, 2, 14, 0, tzinfo=pkt)
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=sf)
+
+        # $466.96 equity -> 3% limit = $14.01
+        rg.update_account(balance=466.96, equity=466.96, now=t1)
+        assert rg.evaluate_entry(0.01, [], balance=466.96, equity=466.96, now=t1).allowed is True
+
+        # Max exposure check: 0.04 > 0.03 cap -> vetoed
+        v_exp = rg.evaluate_entry(0.04, [], balance=466.96, equity=466.96, now=t1)
+        assert not v_exp.allowed and v_exp.reason_code == "max_total_exposure"
+
+        # Floating loss -$14.50 breaches -$14.01 -> locks new entries while open position stays intact
+        v_day = rg.evaluate_entry(
+            0.01, [], balance=466.96, equity=452.46, floating_pnl=-14.50, now=t1
+        )
+        assert not v_day.allowed and v_day.reason_code == "daily_loss_lock"
+        assert rg.is_locked is True
+
+        # Karachi midnight passes (next day) -> daily PnL resets to 0.0, BUT triggered safety lock MUST persist!
+        t2 = datetime(2026, 12, 3, 0, 5, tzinfo=pkt)
+        snap_next = rg.update_account(balance=466.96, equity=466.96, now=t2)
+        assert snap_next["locked"] is True, "Karachi reset must NOT auto-unlock safety lock"
+
+        # Fresh RiskGate loading persisted state also stays locked until manual_reset()
+        rg_reloaded = RiskGate(cfg, project_root=Path(tmp), state_file=sf)
+        assert rg_reloaded.is_locked is True
+        rg_reloaded.manual_reset(current_equity=466.96, current_balance=466.96, now=t2)
+        assert rg_reloaded.is_locked is False
+
+        # Consecutive losses lock test
+        rg_reloaded.update_limits(daily_loss_limit_pct=20.0, equity_drawdown_lock_pct=20.0, max_consecutive_losses=2)
+        rg_reloaded.record_closed_trade(side="buy", entry=3630.0, close_price=3627.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=463.96, equity=463.96, now=t2)
+        assert rg_reloaded.is_locked is False
+        rg_reloaded.record_closed_trade(side="buy", entry=3630.0, close_price=3627.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=460.96, equity=460.96, now=t2)
+        assert rg_reloaded.consec_loss_locked is True and rg_reloaded.is_locked is True
+
+
+def test_broker_tpsl_failure_retry_and_spread_commission() -> None:
+    """Unit test: TP/SL placement retries before emergency close + spread/commission gate."""
+    from risk_gate import DecisionController, RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, _ = _make_engine(tmp)
+        engine.tpsl_retry_pause_s = 0.0
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,625.00", "numbers": [0.01, 3625.00]}]
+        attempts = {"n": 0}
+
+        def _flaky_tpsl(tp: float, sl: float) -> None:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise TerminalError("temporary UI lag")
+
+        term.set_tp_sl = _flaky_tpsl  # type: ignore[method-assign]
+        t = engine.open_trade("buy", reason="retry-test", tp=3640.0, sl=3622.0)
+        assert t is not None and attempts["n"] == 2, "TP/SL should succeed cleanly on retry"
+
+        # Spread + commission cost exceeding max_spread -> WAIT
+        cfg = _base_config()
+        cfg["trading"]["max_spread"] = 0.60
+        cfg["risk"]["commission_per_lot"] = 15.0  # $15/lot = 0.15 XAU/USD points
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "rs.json")
+        dc = DecisionController(cfg, rg, journal)
+        cand = TrapSignal("buy", "support", 3625.0, 5, 3640.0, 3622.0, "test", 3, 4)
+        out = dc.evaluate_candidate(
+            live_price=3626.0,
+            candles_count=5,
+            spread=0.50,  # 0.50 + 0.15 = 0.65 > 0.60
+            news_blocked=False,
+            candidate_signal=cand,
+            ai_enabled=False,
+            ai_meta=None,
+            ai_signal=cand,
+            proposed_lots=0.01,
+            open_positions=[],
+            balance=500.0,
+            equity=500.0,
+        )
+        assert not out.approved and out.decision == "WAIT" and out.reason_code == "high_spread"
+
+
+def test_historical_simulation_risk_gate_and_strategy() -> None:
+    """Historical bar simulation: Strategy -> DecisionController -> RiskGate without changing strategy.py."""
+    from risk_gate import DecisionController, RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["risk"]["daily_loss_limit_pct"] = 3.0
+        strat = LiquidityTrapStrategy(cfg)
+        base = datetime(2026, 12, 1, 9, 0)
+        # Feed 45 candles simulating a clean M1/M5 price path (no random data)
+        prices = [
+            3620.0, 3619.2, 3620.8, 3621.5, 3621.0,
+            3620.3, 3619.6, 3620.4, 3621.8, 3622.4,
+            3621.9, 3620.8, 3619.4, 3620.5, 3622.1,
+        ]
+        for idx, p in enumerate(prices):
+            strat.on_price(p, now=base + timedelta(minutes=idx))
+            strat.on_price(p + 0.35, now=base + timedelta(minutes=idx, seconds=30))
+        journal = Journal(Path(tmp) / "sim_log.jsonl")
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "sim_risk.json")
+        dc = DecisionController(cfg, rg, journal)
+        rg.update_account(balance=466.96, equity=466.96, now=base + timedelta(minutes=16))
+
+        # Run candidate evaluation & simulate a losing streak hitting daily limit
+        sig = strat.evaluate(3622.4, now=base + timedelta(minutes=16))
+        out1 = dc.evaluate_candidate(
+            live_price=3622.4,
+            candles_count=len(strat.builder.candles),
+            spread=0.20,
+            news_blocked=False,
+            candidate_signal=sig,
+            ai_enabled=False,
+            ai_meta=None,
+            ai_signal=sig,
+            proposed_lots=0.01,
+            open_positions=[],
+            balance=466.96,
+            equity=466.96,
+            now=base + timedelta(minutes=17),
+        )
+        assert out1.decision in ("AGREE", "WAIT")
+
+        # Hit daily limit in simulation -> forced signal MUST still be vetoed!
+        rg.record_closed_trade(
+            side="buy", entry=3625.0, close_price=3610.0, volume=0.01, result="closed-sl",
+            explicit_pnl_usd=-15.0, balance=451.96, equity=451.96, now=base + timedelta(minutes=20),
+        )
+        forced = TrapSignal("buy", "support", 3620.0, 5, 3635.0, 3617.0, "sim-trap", 3, 4)
+        out2 = dc.evaluate_candidate(
+            live_price=3620.5,
+            candles_count=len(strat.builder.candles),
+            spread=0.20,
+            news_blocked=False,
+            candidate_signal=forced,
+            ai_enabled=False,
+            ai_meta=None,
+            ai_signal=forced,
+            proposed_lots=0.01,
+            open_positions=[],
+            balance=451.96,
+            equity=451.96,
+            now=base + timedelta(minutes=21),
+        )
+        assert not out2.approved and out2.decision == "VETO" and out2.reason_code == "daily_loss_lock"
+
+
+def test_acceptance_1_daily_loss_limit_keeps_open_tpsl_and_manual_reset() -> None:
+    """Acceptance 1: 3% daily loss locks new trades, keeps open TP/SL untouched, unlocks ONLY via manual Reset."""
+    from risk_gate import RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, state = _make_engine(tmp)
+        rg = RiskGate(engine.config, project_root=Path(tmp), state_file=Path(tmp) / "rs.json")
+        engine.risk_gate = rg
+
+        term.balance = 466.96
+        term.equity = 466.96
+        term.get_equity = lambda: term.equity  # type: ignore[attr-defined]
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,625.00", "numbers": [0.01, 3625.00], "tp_price": 3640.0, "sl_price": 3622.0, "has_tp": True, "has_sl": True}]
+        rg.update_account(balance=466.96, equity=466.96)
+
+        open_t = engine.open_trade("buy", reason="acc1", tp=3640.0, sl=3622.0)
+        assert open_t is not None
+        # Floating drawdown hits 3% limit (-$14.01) while trade stays open
+        term.equity = 452.50
+        rg.update_account(balance=466.96, equity=452.50, active_trade=open_t, live_price=3610.50)
+        assert rg.daily_loss_locked is True
+        # Open trade TP & SL MUST remain untouched
+        assert open_t.tp == 3640.0 and open_t.sl == 3622.0
+
+        # Next trade attempt blocked until manual Reset
+        engine._close(open_t, "closed-sl", "SL hit", 3622.0)
+        term.balance = 452.50
+        blocked_t = engine.open_trade("buy", reason="acc1-blocked", tp=3640.0, sl=3622.0)
+        assert blocked_t is None and state.risk_locked is True
+
+        rg.manual_reset(current_equity=452.50, current_balance=452.50)
+        assert rg.is_locked is False
+        resumed_t = engine.open_trade("buy", reason="acc1-resumed", tp=3640.0, sl=3622.0)
+        assert resumed_t is not None
+
+
+def test_acceptance_2_equity_drawdown_lock_keeps_tpsl_and_manual_reset() -> None:
+    """Acceptance 2: 5% equity drawdown from peak locks trading while keeping open TP/SL untouched."""
+    from risk_gate import RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "dd.json")
+        rg.update_account(balance=500.0, equity=520.0)  # peak = 520.0
+        # 5% drop of 520 = 26.0 -> equity 494.0 triggers drawdown lock
+        rg.update_account(balance=500.0, equity=493.5)
+        assert rg.drawdown_locked is True and rg.is_locked is True
+        v = rg.evaluate_entry(0.01, [], balance=493.5, equity=493.5)
+        assert not v.allowed and v.reason_code == "equity_drawdown_lock"
+        # Unlock ONLY via manual_reset
+        rg.manual_reset(current_equity=493.5, current_balance=493.5)
+        assert rg.drawdown_locked is False and rg.is_locked is False
+        assert rg.evaluate_entry(0.01, [], balance=493.5, equity=493.5).allowed is True
+
+
+def test_acceptance_3_ai_disagreement_and_no_risk_override() -> None:
+    """Acceptance 3: AI disagreement -> WAIT; AI APPROVE cannot override RiskGate veto; missing data -> WAIT."""
+    from risk_gate import DecisionController, RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        journal = Journal(Path(tmp) / "acc3.jsonl")
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "r3.json")
+        dc = DecisionController(cfg, rg, journal)
+        cand = TrapSignal("buy", "support", 3625.0, 5, 3640.0, 3622.0, "trap", 3, 4)
+
+        # Missing price -> WAIT
+        out_missing = dc.evaluate_candidate(
+            live_price=None, candles_count=10, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=False, ai_meta=None, ai_signal=cand,
+            proposed_lots=0.01, open_positions=[],
+        )
+        assert not out_missing.approved and out_missing.decision == "WAIT" and out_missing.reason_code == "missing_data"
+
+        # AI veto -> DISAGREE
+        out_dis = dc.evaluate_candidate(
+            live_price=3625.5, candles_count=10, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=True,
+            ai_meta={"status": "vetoed", "confidence": 42, "reason": "Weak structure"},
+            ai_signal=None, proposed_lots=0.01, open_positions=[],
+        )
+        assert not out_dis.approved and out_dis.decision == "DISAGREE"
+
+        # Force RiskGate lock, then send strong AI APPROVE (confidence 96%) -> STILL VETOED!
+        rg.update_account(balance=500.0, equity=500.0)
+        rg.update_account(balance=500.0, equity=470.0)
+        assert rg.is_locked is True
+        out_override = dc.evaluate_candidate(
+            live_price=3625.5, candles_count=10, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=True,
+            ai_meta={"status": "approved", "confidence": 96, "reason": "AI insists BUY"},
+            ai_signal=cand, proposed_lots=0.01, open_positions=[], balance=470.0, equity=470.0,
+        )
+        assert not out_override.approved and out_override.decision == "VETO"
+
+
+def test_acceptance_4_ai_invalid_json_always_rejected_even_fail_open() -> None:
+    """Acceptance 4: Invalid AI JSON must be rejected (never fail-open into guessing a trade)."""
+    from ai_advisor import AIAdvisor, InvalidAIDecisionError, parse_ai_decision
+    from risk_gate import DecisionController, RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["ai"]["fail_open"] = True
+        cfg["ai"]["api_key"] = "nvapi-test-key"
+        strat = LiquidityTrapStrategy(cfg)
+        base = datetime(2026, 12, 1, 10, 0)
+        strat.builder.candles = [_c(base, i, 3624.0, 3625.0, 3623.0, 3624.5) for i in range(6)]
+        adv = AIAdvisor(cfg, project_root=Path(tmp))
+        cand = TrapSignal("buy", "support", 3623.0, 5, 3638.0, 3622.0, "trap", 3, 4)
+
+        try:
+            parse_ai_decision("Not valid JSON at all: buy 3630")
+            raise AssertionError("Expected InvalidAIDecisionError")
+        except InvalidAIDecisionError:
+            pass
+
+        class _BrokenResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"choices": [{"message": {"content": "{broken_json_response"}}]}
+
+        with patch("ai_advisor.requests.post", return_value=_BrokenResp()):
+            sig, meta = adv.evaluate(strat, 3625.0, cand, spread=0.2)
+        assert sig is None and meta["status"] == "invalid-json"
+
+        journal = Journal(Path(tmp) / "acc4.jsonl")
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "r4.json")
+        dc = DecisionController(cfg, rg, journal)
+        out = dc.evaluate_candidate(
+            live_price=3625.0, candles_count=6, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=True, ai_meta=meta, ai_signal=sig,
+            proposed_lots=0.01, open_positions=[],
+        )
+        assert not out.approved and out.decision == "DISAGREE" and out.reason_code == "invalid_ai_json"
+
+
+def test_acceptance_5_be_and_trailing_sl_confirmed_on_broker_terminal() -> None:
+    """Acceptance 5: BE/Trailing SL requires numeric confirmation on broker row; alerts if unconfirmed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, state = _make_engine(tmp)
+        engine.tpsl_retry_pause_s = 0.0
+        term.is_live_terminal = True  # type: ignore[attr-defined]
+        broker_row = {"raw": "XAU/USD Buy 0.01 3,625.00", "numbers": [0.01, 3625.00], "tp_price": 3640.0, "sl_price": 3622.0, "has_tp": True, "has_sl": True}
+        term.get_open_positions = lambda: [dict(broker_row)]  # type: ignore[method-assign]
+
+        trade = Trade("buy", 3625.0, 3640.0, 3622.0, 0.01, "2026-12-01T10:00:00", status="open")
+        fail_state = {"count": 0, "last_fail": 0.0}
+
+        # Case A: Broker ignores modify_position_sl (sl_price stays 3622.0) -> alert + must NOT mark trailing_on
+        engine._try_trailing(trade, 3633.0, fail_state)  # >= 50% TP (lock_price = 3629.50)
+        assert trade.trailing_on is False and trade.sl == 3622.0
+        assert state.is_alert is True
+
+        # Case B: Broker confirms updated SL on row -> marks trailing_on + updates SL to 3629.50
+        def _confirming_modify(new_sl: float) -> None:
+            broker_row["sl_price"] = round(float(new_sl), 2)
+
+        term.modify_position_sl = _confirming_modify  # type: ignore[method-assign]
+        engine._try_trailing(trade, 3633.0, fail_state)
+        assert trade.trailing_on is True and trade.sl == 3629.50
+
+
+def test_acceptance_6_duplicate_order_and_concurrent_click_prevented() -> None:
+    """Acceptance 6: Double click / concurrent signals open at most ONE trade."""
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, _, _, _ = _make_engine(tmp)
+        term.positions = [{"raw": "XAU/USD Buy 0.01 3,625.00", "numbers": [0.01, 3625.00]}]
+        results: list[Trade | None] = []
+
+        def _worker() -> None:
+            results.append(engine.open_trade("buy", reason="dup", tp=3640.0, sl=3622.0))
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+
+        opened = [r for r in results if r is not None]
+        assert len(opened) == 1, f"Expected strictly 1 trade opened, got {len(opened)}"
+        assert len(term.clicked_sides) == 1, f"Duplicate click fired: {term.clicked_sides}"
+
+
+def test_acceptance_7_browser_reconnect_reconciles_without_duplicating() -> None:
+    """Acceptance 7: Browser reconnect triggers open-position reconciliation and prevents duplicate entry."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["trading"]["auto_start"] = False
+        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl")
+        a.voice.stop()
+        a.voice = FakeVoice()  # type: ignore
+
+        fake_term = FakeTerminal()
+        fake_term.mid_prices = [3631.0, 3632.0]
+        fake_term.is_live_terminal = True  # type: ignore[attr-defined]
+        fake_term.positions = [
+            {"raw": "XAU/USD Buy 0.01 3,628.00", "side": "buy", "volume": 0.01, "numbers": [0.01, 3628.00], "tp_price": 3643.0, "sl_price": 3625.0, "has_tp": True, "has_sl": True}
+        ]
+        reconnected = {"ok": False}
+
+        def _reconnect() -> None:
+            reconnected["ok"] = True
+
+        fake_term.reconnect = _reconnect  # type: ignore[attr-defined]
+        a.terminal = fake_term  # type: ignore[assignment]
+        a.engine.terminal = fake_term
+
+        assert a.engine.active_trade is None
+        cont = a._handle_terminal_error(TerminalError("Target closed"))
+        assert cont is True and reconnected["ok"] is True
+        assert a.engine.active_trade is not None
+        assert a.engine.active_trade.entry == 3628.0 and a.engine.active_trade.tp == 3643.0 and a.engine.active_trade.sl == 3625.0
+        # Attempting another open_trade while reconciled trade is active must be rejected
+        assert a.engine.open_trade("buy", reason="after-reconnect", tp=3645.0, sl=3625.0) is None
+        assert len(fake_term.clicked_sides) == 0
+
+
+def test_acceptance_8_panel_risk_controls_reset_and_regression() -> None:
+    """Acceptance 8: RiskPanel shows Reset & Risk dialog, preserves forbidden-word filter, and documents BE truth."""
+    from risk_panel import RiskPanel
+
+    cfg = _base_config()
+    state = AgentState(cfg)
+    reset_calls = {"n": 0}
+    saved_payloads: list[dict[str, Any]] = []
+
+    panel = RiskPanel(
+        cfg,
+        state,
+        on_start=lambda: None,
+        on_kill=lambda: None,
+        on_risk_reset=lambda: reset_calls.__setitem__("n", reset_calls["n"] + 1) or state.set_risk_status(locked=False, reason="", summary="Risk: Reset OK"),
+        on_risk_limits_save=lambda upd: saved_payloads.append(upd),
+    )
+    try:
+        state.set_risk_status(locked=True, reason="Daily loss limit reached", summary="LOCKED: Daily loss limit (Press Reset)")
+        panel._refresh_status()
+        assert "LOCKED:" in panel.canvas.itemcget(panel._risk_text, "text")
+        panel._handle_risk_reset()
+        assert reset_calls["n"] == 1 and state.risk_locked is False
+
+        panel.open_risk_settings_dialog()
+        assert panel._risk_win is not None and panel._risk_win.winfo_exists()
+        panel.close_risk_settings_dialog()
+
+        panel_src = (PROJECT_ROOT / "risk_panel.py").read_text(encoding="utf-8").lower()
+        assert "nvidia" not in panel_src and "nemotron" not in panel_src and "nvapi" not in panel_src
+        readme_src = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        assert "strict" in readme_src and "25%" in readme_src and "Reset" in readme_src
+    finally:
+        panel.root.destroy()
 
 
 def main() -> int:
