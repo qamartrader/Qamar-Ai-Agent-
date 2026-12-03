@@ -367,7 +367,7 @@ def test_config_matches_section_6() -> None:
     assert cfg["news_filter"]["minutes_after"] == 30
     assert cfg["news_filter"]["currencies"] == ["USD"]
     assert cfg["news_filter"]["impact"] == "High"
-    assert cfg["news_filter"]["fail_closed"] is False
+    assert cfg["news_filter"]["fail_closed"] is True
     assert cfg["voice"]["enabled"] is True
     assert cfg["voice"]["speed"] == 1.05
     assert cfg["voice"]["mic_default"] == "off"
@@ -3560,6 +3560,259 @@ def test_acceptance_8_panel_risk_controls_reset_and_regression() -> None:
         assert "strict" in readme_src and "25%" in readme_src and "Reset" in readme_src
     finally:
         panel.root.destroy()
+
+
+def test_memory_section8_persistence_and_caution() -> None:
+    """Section 8 Memory test: persists profit + loss trades across restart and flags repeat setup losses."""
+    from journal import LearningJournal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        lj1 = LearningJournal(tmp_path)
+        t_win = lj1.record_open(
+            symbol="XAU/USD", side="buy", lot_size=0.01, entry_price=3625.0,
+            tp=3640.0, sl=3622.0, signal_reason="[15M] break-retest-buy@3625.00",
+            ai_confidence=84, news_status="clear", spread_at_entry=0.22,
+        )
+        lj1.mark_verification(t_win["trade_id"], verified=True, note="verified", status="open")
+        lj1.record_close(t_win["trade_id"], exit_price=3640.0, pnl_usd=15.0, outcome="win", close_reason="TP hit")
+
+        t_loss1 = lj1.record_open(
+            symbol="XAU/USD", side="sell", lot_size=0.01, entry_price=3642.0,
+            tp=3627.0, sl=3645.0, signal_reason="[15M] double-trap-sell@3642.00",
+            ai_confidence=70, news_status="clear", spread_at_entry=0.25,
+        )
+        lj1.record_close(t_loss1["trade_id"], exit_price=3645.0, pnl_usd=-3.0, outcome="loss", close_reason="SL hit")
+        t_loss2 = lj1.record_open(
+            symbol="XAU/USD", side="sell", lot_size=0.01, entry_price=3644.0,
+            tp=3629.0, sl=3647.0, signal_reason="[15M] double-trap-sell@3644.00",
+            ai_confidence=68, news_status="clear", spread_at_entry=0.28,
+        )
+        lj1.record_close(t_loss2["trade_id"], exit_price=3647.0, pnl_usd=-3.0, outcome="loss", close_reason="SL hit")
+
+        # Simulated restart: load fresh LearningJournal from disk
+        lj2 = LearningJournal(tmp_path)
+        entries = lj2.read_all()
+        assert len(entries) == 3
+        assert entries[0]["pnl_usd"] == 15.0 and entries[0]["verified_in_terminal"] is True
+        assert entries[1]["pnl_usd"] == -3.0 and entries[2]["pnl_usd"] == -3.0
+        assert entries[0]["ai_confidence"] == 84 and entries[0]["spread_at_entry"] == 0.22
+
+        caution = lj2.check_setup_caution("sell", "[5M] double-trap-sell@3650.00")
+        assert caution["caution"] is True and caution["streak"] == 2
+        assert "loss" in caution["message"].lower()
+
+
+def test_reconciliation_section8_terminal_verify_60s_sync_and_unknown() -> None:
+    """Section 8 Reconciliation test: verifies open trade, detects MISMATCH, syncs close & handles unreadable panel."""
+    from journal import LearningJournal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        engine, term, journal, _, state = _make_engine(tmp)
+        lj = LearningJournal(Path(tmp))
+        engine.learning_journal = lj
+        term.is_live_terminal = True  # type: ignore[attr-defined]
+        term.positions = []
+        orig_click = term.click_trade_button
+
+        def _click_opens_row(s: str) -> None:
+            orig_click(s)
+            term.positions = [
+                {"raw": "XAU/USD Buy 0.01 3,628.00", "side": "buy", "volume": 0.01, "numbers": [0.01, 3628.00], "tp_price": 3643.0, "sl_price": 3625.0, "has_tp": True, "has_sl": True}
+            ]
+
+        term.click_trade_button = _click_opens_row  # type: ignore[method-assign]
+        trade = engine.open_trade("buy", reason="[5M] break-retest-buy@3628.00", tp=3643.0, sl=3625.0, ai_confidence=80, spread_at_entry=0.20)
+        assert trade is not None and lj.read_all()[0]["verified_in_terminal"] is True
+        assert journal.read_all()[-1]["verified_in_terminal"] is True
+
+        # Panel unreadable -> marks UNKNOWN (does NOT pretend closed or profit!)
+        term.last_positions_readable = False  # type: ignore[attr-defined]
+        term.last_positions_error = "DOM selector missing"  # type: ignore[attr-defined]
+        term.positions = []
+        res_u = engine.reconcile_positions(periodic=True, last_price=3635.0)
+        assert res_u is trade and engine.active_trade is trade
+        assert lj.read_all()[0]["reconciliation_status"] == "unknown"
+
+        # Panel readable again and position is gone -> reconciles closed immediately!
+        term.last_positions_readable = True  # type: ignore[attr-defined]
+        term.last_positions_error = None  # type: ignore[attr-defined]
+        term.positions = []
+        res_c = engine.reconcile_positions(periodic=True, last_price=3643.0)
+        assert res_c is None and engine.active_trade is None
+        assert lj.read_all()[0]["reconciliation_status"] == "closed"
+        assert lj.read_all()[0]["outcome"] == "win"
+
+
+def test_account_switch_section8_isolated_memory_and_baselines() -> None:
+    """Section 8 Account switch test: separates journals & risk baselines per account_id with zero mixing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = _base_config()
+        cfg["trading"]["auto_start"] = False
+        a = agent.Agent(cache_path=tmp_path / "c.jsonl")
+        a.voice.stop()
+        a.voice = FakeVoice()  # type: ignore
+        a.learning_journal = __import__("journal").LearningJournal(tmp_path)
+        a.risk_gate.project_root = tmp_path
+        a.engine.learning_journal = a.learning_journal
+
+        acc_box = {"id": "#1111111"}
+        fake_term = FakeTerminal()
+        fake_term.get_account_id = lambda: acc_box["id"]  # type: ignore[attr-defined]
+        a.terminal = fake_term  # type: ignore[assignment]
+        a.engine.terminal = fake_term
+
+        # Connect Account #1111111 & save 1 trade
+        a.sync_account(force=True)
+        a.learning_journal.record_open(
+            symbol="XAU/USD", side="buy", lot_size=0.01, entry_price=3620.0, tp=3635.0, sl=3617.0, signal_reason="acc1-setup"
+        )
+        assert len(a.learning_journal.read_all()) == 1
+
+        # Switch to Account #2222222 -> fresh empty journal, zero contamination!
+        acc_box["id"] = "#2222222"
+        a.sync_account()
+        assert a._active_account_id == "#2222222"
+        assert len(a.learning_journal.read_all()) == 0
+        assert (tmp_path / "learning_journal_2222222.jsonl").exists()
+        assert any("#2222222" in m and "0 trades" in m for m in a.voice.messages)
+
+        # Switch back to #1111111 -> remembers original 1 trade!
+        acc_box["id"] = "#1111111"
+        a.sync_account()
+        assert len(a.learning_journal.read_all()) == 1
+
+
+def test_page_change_section8_dom_rescan_and_safe_pause() -> None:
+    """Section 8 Page change test: DOM rescan fallback recovers changed selectors; missing layout pauses cleanly."""
+    from terminal import ExnessTerminal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _base_config()
+        cfg["terminal"]["dom_retry_wait_seconds"] = 0.01
+        term = ExnessTerminal(cfg)
+        term.page_change_log_path = Path(tmp) / "page_changes.jsonl"
+
+        class _FakeLoc:
+            def __init__(self, text: str = "", visible: bool = True, fail: bool = False) -> None:
+                self._text = text
+                self._visible = visible
+                self._fail = fail
+
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **_kw) -> None:
+                if self._fail or not self._visible:
+                    raise TimeoutError("selector changed")
+
+            def inner_text(self, **_kw) -> str:
+                return self._text
+
+            def is_visible(self) -> bool:
+                return self._visible
+
+            def count(self) -> int:
+                return 0 if self._fail else 1
+
+            def nth(self, _idx: int):
+                return self
+
+        class _FakePage:
+            url = "https://my.exness.market/webtrading/"
+
+            def __init__(self, rescan_ok: bool) -> None:
+                self.rescan_ok = rescan_ok
+
+            def is_closed(self) -> bool:
+                return False
+
+            def locator(self, sel: str, **kw):
+                if sel == "button" and "has_text" not in kw and self.rescan_ok:
+                    return _FakeLoc("Buy 3630.50", visible=True, fail=False)
+                return _FakeLoc(fail=True)
+
+            def get_by_role(self, *_a, **_kw):
+                return _FakeLoc(fail=True)
+
+        # Case A: primary selectors fail -> DOM rescan recovers button + logs page change
+        term._page = _FakePage(rescan_ok=True)  # type: ignore[assignment]
+        found = term.find_trade_button("buy", retries=2)
+        assert "3630.50" in found.inner_text()
+        log_lines = term.page_change_log_path.read_text(encoding="utf-8")
+        assert "selector_fallback" in log_lines
+
+        # Case B: rescan also finds nothing -> raises ControlNotFoundError cleanly without blind clicking
+        term._page = _FakePage(rescan_ok=False)  # type: ignore[assignment]
+        try:
+            term.find_trade_button("buy", retries=2)
+            raise AssertionError("Expected ControlNotFoundError")
+        except ControlNotFoundError as exc:
+            assert "layout changed" in str(exc).lower()
+        assert "layout_changed_paused" in term.page_change_log_path.read_text(encoding="utf-8")
+
+
+def test_failsafe_section8_offline_news_ai_missing_data_and_bad_config() -> None:
+    """Section 8 Fail-Safe test: offline news blocks 30m, bad config pauses @ 0.01, missing live data -> WAIT."""
+    from ai_advisor import AIAdvisor
+    from config_loader import load_config_safe
+    from risk_gate import DecisionController, RiskGate
+
+    # 1) Offline ForexFactory triggers 30m safe pause even when cached events exist
+    cfg = _base_config()
+    assert cfg["news_filter"]["fail_closed"] is True
+    ev_old = NewsEvent("Old Event", "USD", "High", datetime(2026, 1, 1, 10, 0, tzinfo=ZoneInfo("Asia/Karachi")))
+    nf = NewsFilter(cfg, preload_events=[ev_old])
+    with patch("news_filter.requests.get", side_effect=ConnectionError("no internet")):
+        assert nf.refresh() is False
+    blocked, resume_at, title = nf.check()
+    assert blocked is True and resume_at is not None and "fail-closed" in (title or "")
+
+    # 2) Missing or invalid config -> fail-safe paused 0.01 defaults
+    with tempfile.TemporaryDirectory() as tmp:
+        bad_p = Path(tmp) / "broken_config.yaml"
+        bad_p.write_text("trading: [invalid: yaml", encoding="utf-8")
+        safe_cfg, err = load_config_safe(bad_p)
+        assert err is not None
+        assert safe_cfg["risk"]["lots"]["Normal"] == 0.01
+        assert safe_cfg["trading"]["auto_start"] is False
+        assert safe_cfg["safety"].get("config_error_paused") is True
+
+        # 3) Missing candles / price / spread / balance -> WAIT even with fail_open=True
+        strat = LiquidityTrapStrategy(cfg)
+        adv = AIAdvisor(cfg, project_root=Path(tmp))
+        sig_ai, meta_ai = adv.evaluate(strat, 3625.0, None, spread=0.2)
+        assert sig_ai is None and meta_ai["status"] == "wait"
+
+        rg = RiskGate(cfg, project_root=Path(tmp), state_file=Path(tmp) / "rs.json")
+        dc = DecisionController(cfg, rg, Journal(Path(tmp) / "j.jsonl"))
+        cand = TrapSignal("buy", "support", 3625.0, 5, 3640.0, 3622.0, "trap", 3, 4)
+        out_no_spread = dc.evaluate_candidate(
+            live_price=3626.0, candles_count=10, spread=None, news_blocked=False,
+            candidate_signal=cand, ai_enabled=False, ai_meta=None, ai_signal=cand,
+            proposed_lots=0.01, open_positions=[], balance=500.0, equity=500.0, require_spread=True,
+        )
+        assert not out_no_spread.approved and out_no_spread.decision == "WAIT" and out_no_spread.reason_code == "missing_data"
+
+
+def test_docs_section8_check_docs_vs_config_matches() -> None:
+    """Section 8 Docs test: config.yaml matches README.md & DESIGN.md cleanly and catches drift."""
+    import shutil
+    from check_docs_vs_config import check_docs_vs_config
+
+    errors = check_docs_vs_config(PROJECT_ROOT)
+    assert errors == [], f"Docs vs config mismatches found: {errors}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        for name in ("config.yaml", "README.md", "DESIGN.md"):
+            shutil.copy2(PROJECT_ROOT / name, tp / name)
+        # Inject deliberate doc drift and verify script detects it
+        (tp / "DESIGN.md").write_text("# Broken\nDaily loss limit: Nahi lagana\n", encoding="utf-8")
+        drift = check_docs_vs_config(tp)
+        assert len(drift) >= 1
 
 
 def main() -> int:

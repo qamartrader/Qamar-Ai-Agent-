@@ -52,7 +52,10 @@ if not exist "qamar-browser" echo qamar-browser profile: NOT CREATED YET
 if exist "agent.lock" echo agent.lock: ACTIVE
 if not exist "agent.lock" echo agent.lock: CLEAR
 echo.
-echo [6] Logic tests:
+echo [6] Docs vs Config check:
+%PY_CMD% check_docs_vs_config.py
+echo.
+echo [7] Logic tests:
 %PY_CMD% tests/test_logic.py
 echo.
 pause

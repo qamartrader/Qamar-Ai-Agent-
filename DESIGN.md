@@ -29,13 +29,14 @@
 | Terminal & Market | Sirf `XAU/USD` Exness Web Terminal par. |
 | Smart detection | Text/role/label-based Playwright locators + verify-after-write. |
 | TP / SL lazmi | Har trade par TP aur SL lagana lazmi (abhi default `5.0` / `3.0` andaza, demo mein tay hoga). |
-| Trailing & Breakeven rule | `breakeven_trigger_pct: 0.25` (25% target) par SL `entry +/- 0.25` (Cost-to-Cost) move hota hai; `trailing_trigger_pct: 0.50` (50% target) par SL `trailing_lock_pct: 0.30` (30% profit lock) karega. |
+| Trailing & Breakeven rule | **`tpsl_fidelity: "strict"`** (`config.yaml` default): `25%` (`0.25`) cost-to-cost BE skip hota hai; SL sirf **`>=50%` target** (`trailing_trigger_pct: 0.50`) par `trailing_lock_pct: 0.30` (30% profit lock) + broker numeric verify ke saath move hota hai *(pre-strict logs `2026-11-30`/`2026-12-01` mein 25% BE chal chuka hai)*. |
 | Risk panel | Tkinter UI: `Normal` (`0.01`), `Medium` (`0.02`), `High` (`0.03`), `Low` (`0.01` - panel par `"TBD"`). |
-| News filter | Sirf `USD` + `High` impact news par `-15` min pehle se `+30` min baad tak nayi trade band; khuli trade aur trailing chalti rahegi. |
-| Loss ke baad rule | `post_loss_action: "none"` (Pending - user batayega). Koi martingale nahi. |
-| Balance point | `balance_point: null` (Pending - user tay karega). Set ho to balance barabar ya neeche hone par nayi trades band. |
-| Daily loss limit | **Nahi lagana** - user ka wazeh faisla; config ya code mein shamil nahi. |
-| Voice & Tools (`live_voice.py`, `voice.py`, `assistant_tools.py`, `advisor.py`) | Full-duplex Bilingual Live Call (`Edge TTS ur-PK-UzmaNeural` for Urdu + `Kokoro`/`Edge Aria` for English, fallback `F5-TTS OpenBible Urdu` -> `Piper ur_PK`), always-listening `webrtcvad` mic + instant `<250ms` barge-in, `faster-whisper` auto Urdu+English STT, `OpenAI` streaming Nemotron + free tools (`get_time`, `get_price` Exness/CoinGecko, `web_search` DuckDuckGo, `get_news`, `get_weather` Open-Meteo, sandboxed folder read) + proactive `TradingAdvisor` mashwara (never auto-executes without user `"haan"`). |
+| News filter | Sirf `USD` + `High` impact news par `-15` min pehle se `+30` min baad tak nayi trade band (`fail_closed: true`: calendar fail par `30m` fail-safe pause); khuli trade aur trailing chalti rahegi. |
+| Loss ke baad rule | `post_loss_action: "none"` (koi martingale NAHI) + `max_consecutive_losses: 0` (configurable). |
+| Balance point | `balance_point: null` (configurable; balance unreadable on live fail-safe -> WAIT). |
+| Daily Loss & Drawdown Gate | `risk_gate.py`: `daily_loss_limit_pct: 3.0` (`3.0%` daily loss realized + floating), `equity_drawdown_lock_pct: 5.0` (`5.0%` peak drawdown lock), `Asia/Karachi` midnight reset (`daily_reset_hour: 0`), aur lock **sirf manual `Reset` button se** khulega (open TP/SL intact). |
+| Voice & Tools (`live_voice.py`, `voice.py`, `assistant_tools.py`, `advisor.py`) | Ek hi natural Pakistani Urdu male voice **Asad (`ur-PK-AsadNeural`)** via Edge TTS, `mic_default: "off"` (`Mic OFF` par silent), `faster-whisper` (`small`, fallback `base`) auto Urdu+English STT, `OpenAI` streaming Qamar AI + tools (`get_time`, `get_price`, `web_search`, `get_news`, `get_weather`, sandboxed folder read) + proactive `TradingAdvisor` mashwara (never auto-executes without user confirmation). |
+| Trade Memory & Reconciliation | `LearningJournal` (`learning_journal_<account_id>.jsonl`) har trade (`entry`, `tp/sl`, `exit`, `pnl_usd`, `signal_reason`, `ai_confidence`, `news_status`, `spread`) account ID ke mutabiq alag yaad rakhta hai; har trade ke baad `verified_in_terminal` / `MISMATCH` check + har `60s` panel reconciliation (`unknown` jab panel unreadable ho) + har `300s` account switch check. |
 | TP/SL Fidelity (`trade_engine.py`, `config.yaml`) | **`tpsl_fidelity: "strict"`** (kabhi off nahi ho sakta): trade ke saath lagaye gaye TP/SL ko kabhi cut, badla ya jaldi close nahi kiya jata — tabdeeli sirf automatic `50% -> 30%` trailing rule ya user ki wazeh ijazat (`"haan"`) se hoti hai. |
 | Qamar AI (`ai_advisor.py`) | Multi-timeframe (`1M/5M/15M/30M/1H`) live confirmation + autonomous MTF entries (`max_sl_distance <= 5.00`, `min_rr >= 2.0`), `consult_cooldown_seconds: 15`, `fail_open: true` agar key missing/offline ho. Private key `ai_key.txt` mein (panel `AI Key` button se) aur masked as `***...XXXX`. |
 | Mode-agnostic | Agent ke andar koi demo/live flag nahi; jo account Qamar browser mein login hoga usi par trade hogi. |
@@ -66,15 +67,15 @@
 | 6 | Order khul gaya, TP/SL fail (CRITICAL) | Foran `close_first_position()` se band karne ki koshish + screenshot + journal `"error"` (`tp_sl_failed`). Band ho to `"closed-unprotected"`. Na ho to zor se voice warning, panel laal status `"KHATRA: trade khuli hai, TP/SL nahi laga!"`, aur har 10s baad TP/SL lagane ki koshish jab tak lag jaye ya trade band ho. |
 | 7 | Trailing SL move fail | Purana SL barkarar - panic nahi. Log + voice warning. Agle poll par dobara; max 3 dafa jaldi, phir har 30s baad ek dafa. SL kabhi hatao nahi, sirf profit ki taraf aage move karo. |
 | 8 | News ka waqt | Sirf nayi trade band (`-15` min se `+30` min); khuli trade + trailing chalti rahegi. Block shuru par ek dafa voice (resume waqt ke saath). Waqt poora hone par khud resume. |
-| 9 | News calendar download na ho | Purani list + warning. List bilkul na ho to `fail_closed: false` par warning ke saath kaam jaari (`true` ho to trading band). |
-| 10 | Internet disconnect / browser crash / reload | 1 dafa `reconnect()` (`close()` phir `start()`). 2 se zyada reconnect khud se nahi; fail par ruk + alert. Reconnect ke baad khuli trade ka pata `get_open_positions()` se; na chale to user ko batao, assume mat karo. |
+| 9 | News calendar download na ho | **`fail_closed: true` (Fail-Safe):** Calendar fail ho to `30m` safe pause + user ko ittila (andha trade nahi). |
+| 10 | Internet disconnect / browser crash / reload | `reconnect()` + account ID confirm + `reconcile_positions()` (har `60s` bhi). Panel unreadable ho to `"unknown"` likho, assume mat karo. |
 | 11 | Kill switch | `request_stop()` -> loop max 2s mein rukega. Khuli trade force-close nahi (TP/SL hifazat hai). Browser band (agar khud khola ho), journal safe, lock drop, panel `STOPPED`. Hotkey fail ho to startup warning; button + `Ctrl+C` hamesha chalenge. |
 | 12 | Pehle se ek se zyada positions khuli hon | Agent sirf ek trade manage karta hai. Shuru mein position khuli mile to nayi trade nahi; pehli ke band hone ka intezaar + user ko ittila. Apni trade ki pehchan journal ke time + side + volume se. |
-| 13 | Stale element / page structure badal jaye | Koi locator cache nahi - har action se pehle control dobara dhoondo. Strict-mode violation / timeout = `ControlNotFoundError` (Case 1). |
+| 13 | Stale element / page structure badal jaye | Har action par fresh DOM scan; 3 retries (`1s` gap) + page rescan fallback; phir bhi na mile to trading pause + `page_changes.jsonl` log. |
 | 14 | Double order ka khatra | Buy/Sell par ek hi click. Phir `positions` mein tasdeeq (5s). Tasdeeq na ho to dobara click nahi - pehle check ke reject hua ya delay; bilkul na mile to fail aur ruk jao. |
 | 15 | Click ke baad confirmation dialog | Order click ke baad 1s waqfa, phir 3s tak `"Confirm"` / `"Place order"` button check; nazar aaye to dabao, warna tasdeeq step par aage barho. |
 | 16 | Slippage - click se pehle ki price vs asal entry | TP/SL hamesha asal entry price (`positions` list se, gold range `1000..10000`) par. Na mile to fresh mid price best-effort, bilkul na mile to entry abort; TP/SL fail par Case 6 flow. |
-| 17 | Balance parhna fail | Check skip (log) - na-maloom balance par trading band nahi. Balance point set ho aur balance us ke barabar ya neeche ho to nayi trades band + ittila; khuli trade manage hoti rahegi. |
+| 17 | Balance / Spread parhna fail | **Fail-Safe WAIT:** Live market data, spread, ya balance unreadable ho to nayi trade pause (`WAIT`). Balance <= `balance_point` par nayi trades band. |
 | 18 | Risk level trade ke darmiyan badal jaye | Naya level agli trade se laagu. Khuli trade ka lot/TP/SL nahi badlega. |
 | 19 | Voice / Mic / Live Call fail | Print / neural fallback - trading loop hamesha chalta rahega. Bolna ya sunna kabhi trade ko block nahi karta (isolated daemon threads). |
 | 20 | Timezone masla (news) | Feed ka US Eastern (`America/New_York`) waqt `Asia/Karachi` mein convert. Windows par `tzdata` lazmi. Na mile to UTC fallback + startup warning. |
@@ -96,4 +97,4 @@
 - `risk.post_loss_action`: `"none"` (pending - user loss ke baad ka rule baad mein batayega).
 - `trading.tp_distance` / `sl_distance`: `5.0` / `3.0` (tentative andaza - demo testing mein final hoga).
 - Strategy: **Same Level Rule** (`strategy.py`) lagayi ja chuki hai (`random_test_mode: false`).
-- Daily loss limit: **Nahi lagana** (user ne mana kiya hai).
+- Daily Loss & Drawdown Gate: Configurable (`3.0%` daily / `5.0%` drawdown default) via `config.yaml` and Panel `Risk` dialog; manual `Reset` required.

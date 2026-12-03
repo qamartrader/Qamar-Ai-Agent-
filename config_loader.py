@@ -13,6 +13,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "url": "https://my.exness.market/webtrading/",
         "symbol": "XAU/USD",
         "browser_profile_dir": "qamar-browser",
+        "dom_retry_wait_seconds": 1.0,
     },
     "agent_name": "Qamar AI agent FX",
     "trading": {
@@ -20,6 +21,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_start": True,
         "trade_cooldown_seconds": 10,
         "poll_seconds": 2,
+        "reconcile_interval_seconds": 60,
+        "account_check_interval_seconds": 300,
         "max_spread": 0.60,
         "tp_distance": 5.0,
         "sl_distance": 3.0,
@@ -86,7 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "impact": "High",
         "calendar_url": "https://nfs.faireconomy.media/ff_calendar_thisweek.xml",
         "refresh_minutes": 60,
-        "fail_closed": False,
+        "fail_closed": True,
     },
     "voice": {
         "enabled": True,
@@ -307,6 +310,22 @@ def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
     merged = _merge(DEFAULT_CONFIG, loaded)
     _validate_config(merged)
     return merged
+
+
+def load_config_safe(path: str | Path = "config.yaml") -> tuple[dict[str, Any], str | None]:
+    """
+    Fail-safe config loader: if YAML is missing or invalid, returns safe defaults
+    (lot=0.01, auto_start=False, trading paused) and the error string instead of running half-parsed config.
+    """
+    try:
+        return load_config(path), None
+    except Exception as exc:
+        safe = deepcopy(DEFAULT_CONFIG)
+        safe["risk"]["level"] = "Normal"
+        safe["risk"]["lots"]["Normal"] = 0.01
+        safe["trading"]["auto_start"] = False
+        safe.setdefault("safety", {})["config_error_paused"] = True
+        return safe, f"{type(exc).__name__}: {exc}"
 
 
 def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:

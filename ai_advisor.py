@@ -384,8 +384,9 @@ class AIAdvisor:
           - If candidate_signal exists: Qamar AI confirms or vetoes it.
           - If candidate_signal is None & allow_autonomous_entries=True: evaluates M1/M5/M15/M30/1H snapshots.
         """
-        if live_price is None or live_price <= 0:
-            self.last_summary = "Missing live price"
+        candles = list(getattr(getattr(strategy, "builder", None), "candles", []))
+        if live_price is None or live_price <= 0 or len(candles) < 2:
+            self.last_summary = "Missing live market data"
             return None, {"status": "wait", "reason": "missing-market-data"}
 
         if not self.has_api_key():
@@ -393,7 +394,6 @@ class AIAdvisor:
             meta = {"status": "no-key", "reason": "Qamar AI key missing"}
             return (candidate_signal if self.fail_open else None), meta
 
-        candles = list(getattr(getattr(strategy, "builder", None), "candles", []))
         now_mono = time.monotonic()
         if candidate_signal is None:
             if not self.allow_autonomous_entries or len(candles) < 6:

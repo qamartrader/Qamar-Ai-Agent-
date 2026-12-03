@@ -14,8 +14,8 @@ import traceback
 from typing import Any
 
 from ai_advisor import AIAdvisor
-from config_loader import load_config, save_risk_settings
-from journal import Journal
+from config_loader import load_config, load_config_safe, save_risk_settings
+from journal import Journal, LearningJournal, normalize_account_id
 from news_filter import NewsFilter
 from risk_gate import DecisionController, RiskGate
 from risk_panel import RiskPanel
@@ -136,16 +136,20 @@ class Agent:
         cache_path: str | Path | None = None,
     ) -> None:
         self._config_path = Path(config_path)
-        self.config = load_config(self._config_path)
+        self.config, self._config_error = load_config_safe(self._config_path)
         self.state = AgentState(self.config)
         self.voice = Voice(self.config, self.state)
         self.journal = Journal(PROJECT_ROOT / "trades_log.jsonl")
+        self.learning_journal = LearningJournal(PROJECT_ROOT)
         self.news = NewsFilter(self.config)
         self.ai = AIAdvisor(self.config, project_root=PROJECT_ROOT)
         self.terminal = ExnessTerminal(self.config)
         self.strategy = build_strategy(self.config, cache_path=cache_path)
         self.risk_gate = RiskGate(self.config, project_root=PROJECT_ROOT)
         self.decision_ctrl = DecisionController(self.config, self.risk_gate, self.journal)
+        self._last_spread: float | None = None
+        self._last_ai_confidence: int | None = None
+        self._last_news_status: str = "clear"
         self.engine = TradeEngine(
             self.config,
             self.state,
@@ -155,6 +159,10 @@ class Agent:
             on_price=self.strategy.on_price,
             candle_count_fn=lambda: len(self.strategy.builder.candles),
             risk_gate=self.risk_gate,
+            learning_journal=self.learning_journal,
+            news_status_fn=lambda: self._last_news_status,
+            spread_fn=lambda: self._last_spread,
+            ai_confidence_fn=lambda: self._last_ai_confidence,
         )
 
         self._lock_path = PROJECT_ROOT / LOCK_FILE
@@ -166,12 +174,21 @@ class Agent:
         self._balance_announced = False
         self._open_pos_announced = False
         self._risk_lock_announced = False
+        self._active_account_id: str = "default"
+        self._last_account_check_mono: float = 0.0
+        self._last_reconcile_mono: float = 0.0
+        self._last_caution_key: str = ""
+        self._last_setup_caution: dict[str, Any] | None = None
         self._last_heartbeat = 0.0
-        self._last_spread: float | None = None
         self._last_signal_info: dict[str, Any] | None = None
         self._last_positions: list[dict[str, Any]] = []
         self._last_candle_count: int = len(self.strategy.builder.candles)
         self._sync_risk_state()
+        if self._config_error:
+            self.state.set_status(
+                f"CONFIG ERROR (paused, safe 0.01 defaults): {self._config_error}",
+                is_alert=True,
+            )
         if hasattr(self.voice, "set_state_provider"):
             self.voice.set_state_provider(self._build_voice_state)
         if hasattr(self.voice, "set_trade_engine"):
@@ -285,9 +302,43 @@ class Agent:
             "open_trade": open_trade_dict,
             "last_signal": self._last_signal_info,
             "risk": self.risk_gate.status_snapshot(),
+            "account_id": self._active_account_id,
+            "learning_memory": self.learning_journal.summary_for_ai(),
+            "last_setup_caution": self._last_setup_caution,
             "agent_status": self.state.status,
             "running": self.state.running,
         }
+
+    def sync_account(self, *, force: bool = False) -> str:
+        """Detects active Exness account (#XXXX) and switches isolated journals/risk baselines cleanly."""
+        self._last_account_check_mono = time.monotonic()
+        acc_fn = getattr(self.terminal, "get_account_id", None)
+        if not callable(acc_fn):
+            return self._active_account_id
+        try:
+            raw_acc = acc_fn()
+        except Exception:
+            return self._active_account_id
+        if not raw_acc:
+            return self._active_account_id
+        norm = normalize_account_id(raw_acc)
+        if norm != "default" and (force or norm != self._active_account_id):
+            if norm != self._active_account_id:
+                self._active_account_id = norm
+                self.journal.set_account(norm)
+                self.risk_gate.switch_account(norm)
+                _, remembered, _ = self.learning_journal.switch_account(norm)
+                self.engine.active_trade = None
+                self.journal.record("account_switched", account_id=norm, remembered_trades=remembered)
+                try:
+                    self.engine.reconcile_positions(periodic=False)
+                except Exception as exc:
+                    print(f"[Account switch reconcile warning] {exc}")
+                self._sync_risk_state()
+                msg = f"Account badal gaya hai - ab {norm} par kaam ho raha hai, is account ki {remembered} trades yaad hain."
+                self.state.set_status(msg)
+                self.voice.say(msg)
+        return self._active_account_id
 
     def _sync_risk_state(self) -> dict[str, Any]:
         snap = self.risk_gate.status_snapshot()
@@ -338,6 +389,11 @@ class Agent:
         self.journal.record("risk_config_updated", **{k: v for k, v in updates.items()})
 
     def on_start(self) -> None:
+        if self._config_error:
+            msg = f"Cannot start: invalid config ({self._config_error}). Trading paused safely on 0.01 defaults."
+            self.state.set_status(msg, is_alert=True)
+            self.voice.say("Config error detected. Please fix config before starting.")
+            return
         if self.state.running or (self._worker_thread is not None and self._worker_thread.is_alive()):
             return
         self.state.clear_stop()
@@ -537,7 +593,9 @@ class Agent:
                 return
 
             try:
+                self.sync_account(force=True)
                 self.engine.reconcile_positions()
+                self._last_reconcile_mono = time.monotonic()
                 bal, eq = self._safe_terminal_account()
                 self.risk_gate.update_account(
                     balance=bal,
@@ -575,7 +633,9 @@ class Agent:
             try:
                 self.terminal.reconnect()
                 try:
+                    self.sync_account(force=True)
                     self.engine.reconcile_positions()
+                    self._last_reconcile_mono = time.monotonic()
                     bal, eq = self._safe_terminal_account()
                     self.risk_gate.update_account(
                         balance=bal,
@@ -599,9 +659,18 @@ class Agent:
         return False
 
     def _loop(self) -> None:
+        if self._config_error:
+            self.state.set_status(f"CONFIG ERROR - trading PAUSED: {self._config_error}", is_alert=True)
+            return
+
         trading = self.config.get("trading", {})
         poll_s = float(trading.get("poll_seconds", 2))
         cooldown_s = float(trading.get("trade_cooldown_seconds", 30))
+        reconcile_iv = max(5.0, float(trading.get("reconcile_interval_seconds", 60.0)))
+        account_check_iv = max(15.0, float(trading.get("account_check_interval_seconds", 300.0)))
+        is_exness_live = callable(getattr(self.terminal, "get_spread", None)) and callable(
+            getattr(self.terminal, "get_account_metrics", None)
+        )
 
         while not self.state.stop_requested:
             now_mono = time.monotonic()
@@ -610,6 +679,9 @@ class Agent:
                 self._last_heartbeat = now_mono
 
             try:
+                if (now_mono - self._last_account_check_mono) >= account_check_iv:
+                    self.sync_account()
+
                 mid_price = self.terminal.get_mid_price()
                 if mid_price is not None:
                     self.strategy.on_price(mid_price)
@@ -632,6 +704,19 @@ class Agent:
                             break
 
                 positions = self.terminal.get_open_positions()
+                readable = bool(getattr(self.terminal, "last_positions_readable", True))
+                if is_exness_live and not readable:
+                    err = getattr(self.terminal, "last_positions_error", None) or "panel DOM missing"
+                    self.state.set_status("Exness panel unreadable - trading PAUSED (status unknown)", is_alert=True)
+                    self.decision_ctrl._log_decision("WAIT", "missing_data", f"Exness panel unreadable: {err}")
+                    self._sleep_poll(poll_s)
+                    continue
+
+                if (now_mono - self._last_reconcile_mono) >= reconcile_iv:
+                    self._last_reconcile_mono = now_mono
+                    if self.engine.active_trade is not None or self.learning_journal.open_entries():
+                        self.engine.reconcile_positions(periodic=True, last_price=mid_price)
+
                 self._last_positions = list(positions or [])
                 bal, eq = self._safe_terminal_account()
                 snap = self.risk_gate.update_account(
@@ -674,18 +759,22 @@ class Agent:
                 if self.state.news_filter_on:
                     blocked, resume_at, title = self.news.check()
                     if blocked:
+                        self._last_news_status = f"paused:{title}"
                         resume_str = resume_at.strftime("%H:%M") if resume_at else "later"
                         msg = f"Paused for news ({title}), resumes at {resume_str}"
-                        self.state.set_status(msg)
+                        self.state.set_status(msg, is_alert="unavailable" in str(title or "").lower())
                         self.decision_ctrl._log_decision("WAIT", "news", msg)
                         if not self._news_announced:
-                            self.voice.say(f"Trading paused due to high impact news, resuming at {resume_str}")
+                            self.voice.say(f"Trading paused due to high impact news or calendar fail-safe, resuming at {resume_str}")
                             self._news_announced = True
                         self._sleep_poll(poll_s)
                         continue
+                    self._last_news_status = "clear"
                     if self._news_announced:
                         self.voice.say("News window ended, trading resumed.")
                         self._news_announced = False
+                else:
+                    self._last_news_status = "filter_off"
 
                 if self.engine.balance_below_point():
                     msg = "Balance is below balance point - new trades paused."
@@ -707,6 +796,18 @@ class Agent:
                 spread_fn = getattr(self.terminal, "get_spread", None)
                 spread = spread_fn() if callable(spread_fn) else None
                 self._last_spread = spread
+                if is_exness_live and spread is None:
+                    self.state.set_status("Missing spread reading - WAIT (fail-safe)", is_alert=True)
+                    self.decision_ctrl._log_decision("WAIT", "missing_data", "Missing live spread reading")
+                    self._sleep_poll(poll_s)
+                    continue
+
+                if is_exness_live and bal is None:
+                    self.state.set_status("Missing account balance reading - WAIT (fail-safe)", is_alert=True)
+                    self.decision_ctrl._log_decision("WAIT", "missing_data", "Missing live balance reading")
+                    self._sleep_poll(poll_s)
+                    continue
+
                 max_spread = float(trading.get("max_spread", 0.0) or 0.0)
                 comm_pts = round(self.risk_gate.commission_per_lot / 100.0, 4)
                 eff_spread = (float(spread) + comm_pts) if spread is not None else None
@@ -720,10 +821,16 @@ class Agent:
                 candidate_signal, reason = decide_entry(self.config, self.strategy, mid_price)
                 ai_signal = candidate_signal
                 ai_meta: dict[str, Any] | None = None
+                self._last_ai_confidence = None
                 if self.state.ai_on:
                     ai_signal, ai_meta = self.ai.evaluate(
                         self.strategy, mid_price, candidate_signal, spread=spread
                     )
+                    if isinstance(ai_meta, dict) and ai_meta.get("confidence") is not None:
+                        try:
+                            self._last_ai_confidence = int(ai_meta["confidence"])
+                        except (TypeError, ValueError):
+                            pass
 
                 outcome = self.decision_ctrl.evaluate_candidate(
                     live_price=mid_price,
@@ -739,6 +846,8 @@ class Agent:
                     balance=bal,
                     equity=eq,
                     active_trade=self.engine.active_trade,
+                    require_spread=is_exness_live,
+                    require_balance=is_exness_live,
                 )
 
                 if not outcome.approved or outcome.signal is None:
@@ -780,6 +889,27 @@ class Agent:
                 signal_obj = outcome.signal
                 reason = signal_obj.reason
 
+                caution = self.learning_journal.check_setup_caution(signal_obj.side, reason)
+                self._last_setup_caution = caution
+                if caution["caution"]:
+                    ckey = f"{signal_obj.setup_idx}:{caution['pattern']}"
+                    if self._last_caution_key != ckey:
+                        self._last_caution_key = ckey
+                        self.journal.record(
+                            "memory_caution",
+                            pattern=caution["pattern"],
+                            streak=caution["streak"],
+                            message=caution["message"],
+                        )
+                        self.voice.say(caution["message"])
+
+                if is_exness_live:
+                    prev_acc = self._active_account_id
+                    cur_acc = self.sync_account(force=True)
+                    if cur_acc != prev_acc:
+                        self._sleep_poll(poll_s)
+                        continue
+
                 self._last_signal_info = {
                     "side": signal_obj.side,
                     "level": round(signal_obj.level_price, 2),
@@ -810,6 +940,9 @@ class Agent:
                     swift_exit_candles=signal_obj.swift_exit_candles,
                     stagnation_exit_candles=signal_obj.stagnation_exit_candles,
                     known_positions=positions,
+                    ai_confidence=self._last_ai_confidence,
+                    news_status=self._last_news_status,
+                    spread_at_entry=spread,
                 )
                 if trade is not None:
                     result = self.engine.monitor_trade(trade)

@@ -45,7 +45,8 @@ class NewsFilter:
             nf.get("calendar_url", "https://nfs.faireconomy.media/ff_calendar_thisweek.xml")
         )
         self.refresh_minutes = int(nf.get("refresh_minutes", 60))
-        self.fail_closed = bool(nf.get("fail_closed", False))
+        self.fail_closed = bool(nf.get("fail_closed", True))
+        self.fail_pause_minutes = max(5, int(nf.get("fail_pause_minutes", 30)))
 
         self.local_tz, self.tz_fallback = _resolve_timezone("Asia/Karachi", "Karachi")
         self.eastern_tz, eastern_fb = _resolve_timezone("America/New_York", "Eastern")
@@ -54,6 +55,7 @@ class NewsFilter:
         self._lock = threading.Lock()
         self._events: list[NewsEvent] = []
         self.last_error: str | None = None
+        self._fail_pause_until: datetime | None = None
         self._last_refresh_mono: float | None = None
 
         if preload_events is not None:
@@ -148,12 +150,15 @@ class NewsFilter:
             with self._lock:
                 self._events = self._filter_events(events)
                 self.last_error = None
+                self._fail_pause_until = None
                 self._last_refresh_mono = time.monotonic()
             return True
         except Exception as exc:
             with self._lock:
                 self.last_error = str(exc)
-            print(f"[News warning] Calendar refresh failed (keeping previous list): {exc}")
+                if self.fail_closed:
+                    self._fail_pause_until = datetime.now(self.local_tz) + timedelta(minutes=self.fail_pause_minutes)
+            print(f"[News warning] Calendar refresh failed (fail-safe pause active={self.fail_closed}): {exc}")
             return False
 
     def maybe_refresh(self) -> None:
@@ -175,9 +180,13 @@ class NewsFilter:
         with self._lock:
             events = list(self._events)
             last_error = self.last_error
+            pause_until = self._fail_pause_until
 
-        if last_error and not events and self.fail_closed:
-            return True, None, "calendar unavailable (fail-closed)"
+        if self.fail_closed and (last_error or (pause_until is not None and current < pause_until)):
+            resume = pause_until if (pause_until is not None and current < pause_until) else (
+                current + timedelta(minutes=self.fail_pause_minutes)
+            )
+            return True, resume, f"calendar unavailable (fail-closed {self.fail_pause_minutes}m pause)"
 
         active_title: str | None = None
         resume_at: datetime | None = None

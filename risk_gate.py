@@ -11,7 +11,7 @@ import threading
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from journal import Journal
+from journal import Journal, account_slug, normalize_account_id
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 GOLD_USD_PER_LOT_POINT = 100.0  # XAU/USD standard 100 oz/lot ($1/point per 0.01 lot)
@@ -52,6 +52,8 @@ class RiskGate:
         self._lock = threading.RLock()
         self.config = config
         self.project_root = Path(project_root)
+        self.account_id = "default"
+        self._explicit_state_override = state_file is not None
 
         rcfg = config.get("risk", {})
         if state_file is not None:
@@ -183,6 +185,41 @@ class RiskGate:
                     except Exception:
                         pass
             self._save_persisted_state_locked()
+
+    def switch_account(self, new_account_id: str | None) -> bool:
+        """Switches RiskGate persistence & baselines cleanly when Exness account changes."""
+        with self._lock:
+            norm = normalize_account_id(new_account_id)
+            if norm == self.account_id:
+                return False
+            self._save_persisted_state_locked()
+            self.account_id = norm
+            if not self._explicit_state_override:
+                raw_sf = str(self.config.get("risk", {}).get("state_file", "risk_state.json")).strip()
+                if raw_sf:
+                    base_p = Path(raw_sf)
+                    if not base_p.is_absolute():
+                        base_p = self.project_root / base_p
+                    if norm == "default":
+                        self.state_path = base_p
+                    else:
+                        slug = account_slug(norm)
+                        self.state_path = base_p.parent / f"{base_p.stem}_{slug}{base_p.suffix or '.json'}"
+            self.current_day = ""
+            self.day_start_equity = None
+            self.peak_equity = None
+            self.last_equity = None
+            self.last_balance = None
+            self.last_floating_pnl = 0.0
+            self.daily_realized_pnl = 0.0
+            self.consecutive_losses = 0
+            self.daily_loss_locked = False
+            self.drawdown_locked = False
+            self.consec_loss_locked = False
+            self.lock_reason = ""
+            self.locked_at = ""
+            self._load_persisted_state()
+            return True
 
     @staticmethod
     def _estimate_open_lots(open_positions: list[dict[str, Any]] | None) -> float:
@@ -606,8 +643,23 @@ class DecisionController:
         floating_pnl: float | None = None,
         active_trade: Any = None,
         now: datetime | None = None,
+        require_spread: bool = False,
+        require_balance: bool = False,
+        account_verified: bool = True,
     ) -> DecisionOutcome:
-        # 1) Hard Market Data validation
+        # 1) Hard Market / Account Data validation (Fail-Safe: missing data -> WAIT)
+        if not account_verified:
+            msg = "Exness account not verified yet - WAIT"
+            self._log_decision("WAIT", "missing_data", msg)
+            return DecisionOutcome(False, "WAIT", "missing_data", msg)
+        if require_spread and spread is None:
+            msg = "Missing live spread reading - WAIT"
+            self._log_decision("WAIT", "missing_data", msg)
+            return DecisionOutcome(False, "WAIT", "missing_data", msg)
+        if require_balance and balance is None:
+            msg = "Missing live account balance reading - WAIT"
+            self._log_decision("WAIT", "missing_data", msg)
+            return DecisionOutcome(False, "WAIT", "missing_data", msg)
         if live_price is None or not math.isfinite(float(live_price)) or float(live_price) <= 0 or candles_count < 1:
             msg = "Missing market data (price/candles) - WAIT"
             self._log_decision("WAIT", "missing_data", msg)

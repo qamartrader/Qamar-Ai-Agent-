@@ -70,6 +70,7 @@ class Trade:
     swift_exit_candles: int = 0
     stagnation_exit_candles: int = 0
     entry_candle_idx: int = 0
+    learning_id: str = ""
 
 
 class TradeEngine:
@@ -86,6 +87,10 @@ class TradeEngine:
         on_price: Callable[[float], None] | None = None,
         candle_count_fn: Callable[[], int] | None = None,
         risk_gate: Any = None,
+        learning_journal: Any = None,
+        news_status_fn: Callable[[], str] | None = None,
+        spread_fn: Callable[[], float | None] | None = None,
+        ai_confidence_fn: Callable[[], int | None] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -95,6 +100,10 @@ class TradeEngine:
         self.on_price = on_price
         self.candle_count_fn = candle_count_fn
         self.risk_gate = risk_gate
+        self.learning_journal = learning_journal
+        self.news_status_fn = news_status_fn
+        self.spread_fn = spread_fn
+        self.ai_confidence_fn = ai_confidence_fn
 
         trading = config.get("trading", {})
         self.poll_seconds = float(trading.get("poll_seconds", 2))
@@ -106,6 +115,7 @@ class TradeEngine:
         self.trailing_lock_pct = float(trading.get("trailing_lock_pct", 0.30))
         self.tpsl_fidelity = str(trading.get("tpsl_fidelity", "strict")).strip().lower() or "strict"
         self.tp_sl_retry_seconds = 10.0
+        self.reconcile_interval_seconds = float(trading.get("reconcile_interval_seconds", 60.0))
         self.tpsl_retry_pause_s = float(trading.get("tpsl_retry_pause_seconds", 0.3))
         self.duplicate_cooldown_s = float(trading.get("duplicate_cooldown_seconds", 12.0))
         self._order_lock = threading.Lock()
@@ -197,6 +207,85 @@ class TradeEngine:
         except Exception:
             pass
 
+    def _fetch_positions_status(self) -> tuple[bool, list[dict[str, Any]], str | None]:
+        st_fn = getattr(self.terminal, "get_open_positions_status", None)
+        if callable(st_fn):
+            st = st_fn()
+            return bool(st.get("readable", True)), list(st.get("positions") or []), st.get("error")
+        pos = self.terminal.get_open_positions()
+        readable = bool(getattr(self.terminal, "last_positions_readable", True))
+        err = getattr(self.terminal, "last_positions_error", None)
+        return readable, list(pos or []), err
+
+    def _verify_opened_trade_in_panel(
+        self, trade: Trade, observed_positions: list[dict[str, Any]]
+    ) -> bool | None:
+        """Verifies side, lot size, and entry price of an opened trade against Exness panel row."""
+        readable = bool(getattr(self.terminal, "last_positions_readable", True))
+        if not readable:
+            err = str(getattr(self.terminal, "last_positions_error", None) or "panel unreadable")
+            self.journal.record("reconcile_unknown", side=trade.side, entry=trade.entry, detail=err)
+            if self.learning_journal is not None and trade.learning_id:
+                self.learning_journal.mark_verification(
+                    trade.learning_id, verified=None, note=f"unknown: {err}", status="unknown"
+                )
+            self.state.set_status("Exness panel unreadable - verification UNKNOWN", is_alert=True)
+            return None
+
+        if not observed_positions:
+            note = "MISMATCH: opened order not visible in Exness positions panel"
+            self.journal.record("reconcile_mismatch", side=trade.side, entry=trade.entry, volume=trade.volume, detail=note)
+            if self.learning_journal is not None and trade.learning_id:
+                self.learning_journal.mark_verification(trade.learning_id, verified=False, note=note, status="mismatch")
+            self.state.set_status(note, is_alert=True)
+            self.voice.say("Warning! Opened trade does not match Exness panel.")
+            return False
+
+        matched = False
+        mismatch_reasons: list[str] = []
+        for pos in observed_positions:
+            side_val = str(pos.get("side") or "").strip().lower()
+            vol_val = pos.get("volume")
+            entry_val: float | None = pos.get("open_price")
+            if entry_val is None:
+                for num in pos.get("numbers", []):
+                    try:
+                        nf = float(num)
+                        if GOLD_MIN_PRICE <= nf <= GOLD_MAX_PRICE:
+                            entry_val = nf
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            side_ok = (not side_val) or (side_val == trade.side.lower())
+            vol_ok = (vol_val is None) or (abs(float(vol_val) - trade.volume) <= 0.005)
+            entry_ok = (entry_val is None) or (abs(float(entry_val) - trade.entry) <= 2.50)
+            if side_ok and vol_ok and entry_ok:
+                matched = True
+                break
+            mismatch_reasons.append(f"side={side_val or '?'} vol={vol_val} entry={entry_val}")
+
+        if matched:
+            if self.learning_journal is not None and trade.learning_id:
+                self.learning_journal.mark_verification(
+                    trade.learning_id, verified=True, note="verified_in_terminal", status="open"
+                )
+            return True
+
+        note = f"MISMATCH vs Exness panel ({'; '.join(mismatch_reasons)})"
+        self.journal.record(
+            "reconcile_mismatch",
+            side=trade.side,
+            entry=trade.entry,
+            volume=trade.volume,
+            detail=note,
+            verified_in_terminal=False,
+        )
+        if self.learning_journal is not None and trade.learning_id:
+            self.learning_journal.mark_verification(trade.learning_id, verified=False, note=note, status="mismatch")
+        self.state.set_status("MISMATCH: Opened trade differs from Exness panel!", is_alert=True)
+        self.voice.say("Alert! Opened trade does not match Exness positions panel.")
+        return False
+
     def open_trade(
         self,
         side: str,
@@ -207,6 +296,9 @@ class TradeEngine:
         swift_exit_candles: int = 0,
         stagnation_exit_candles: int = 0,
         known_positions: list[dict[str, Any]] | None = None,
+        ai_confidence: int | None = None,
+        news_status: str | None = None,
+        spread_at_entry: float | None = None,
     ) -> Trade | None:
         """4 steps mein trade kholta hai: Guards -> Volume -> Click -> Entry tasdeeq -> TP/SL."""
         with self._order_lock:
@@ -369,6 +461,31 @@ class TradeEngine:
                 return t_unprot
 
             entry_c_idx = self.candle_count_fn() if self.candle_count_fn is not None else 0
+            learn_id = ""
+            if self.learning_journal is not None:
+                eff_conf = ai_confidence if ai_confidence is not None else (
+                    self.ai_confidence_fn() if callable(self.ai_confidence_fn) else None
+                )
+                eff_news = news_status if news_status is not None else (
+                    self.news_status_fn() if callable(self.news_status_fn) else "clear"
+                )
+                eff_spread = spread_at_entry if spread_at_entry is not None else (
+                    self.spread_fn() if callable(self.spread_fn) else None
+                )
+                rec = self.learning_journal.record_open(
+                    symbol=str(self.config.get("terminal", {}).get("symbol", "XAU/USD")),
+                    side=side,
+                    lot_size=lots,
+                    entry_price=entry,
+                    tp=target_tp,
+                    sl=target_sl,
+                    signal_reason=reason,
+                    ai_confidence=eff_conf,
+                    news_status=eff_news,
+                    spread_at_entry=eff_spread,
+                )
+                learn_id = str(rec.get("trade_id", ""))
+
             trade = Trade(
                 side=side,
                 entry=entry,
@@ -381,8 +498,10 @@ class TradeEngine:
                 swift_exit_candles=int(swift_exit_candles),
                 stagnation_exit_candles=int(stagnation_exit_candles),
                 entry_candle_idx=entry_c_idx,
+                learning_id=learn_id,
             )
             self.active_trade = trade
+            verified = self._verify_opened_trade_in_panel(trade, self._last_entry_positions)
             self.voice.say(f"{side} trade opened, {lots:.2f} lot. TP and SL attached.")
             self.journal.record(
                 "open",
@@ -392,8 +511,11 @@ class TradeEngine:
                 sl=target_sl,
                 volume=lots,
                 reason=reason,
+                learning_id=learn_id or None,
+                verified_in_terminal=verified,
             )
-            self.state.set_status(f"Trade open: {side.upper()} {lots:.2f} @ {entry:.2f}")
+            if not self.state.is_alert:
+                self.state.set_status(f"Trade open: {side.upper()} {lots:.2f} @ {entry:.2f}")
             self.state.set_trade_info(
                 f"{side.upper()} {lots:.2f} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
             )
@@ -409,6 +531,13 @@ class TradeEngine:
         if self.active_trade is trade:
             self.active_trade = None
         self._last_click_sig = None
+
+        pnl_usd: float | None = None
+        if price is not None and trade.entry > 0:
+            pts = (float(price) - trade.entry) if trade.side.lower() == "buy" else (trade.entry - float(price))
+            comm = float(getattr(self.risk_gate, "commission_per_lot", 0.0) or 0.0) * float(trade.volume)
+            pnl_usd = round(pts * float(trade.volume) * 100.0 - comm, 2)
+
         if self.risk_gate is not None:
             bal = self.terminal.get_balance()
             eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
@@ -418,10 +547,38 @@ class TradeEngine:
                 close_price=price,
                 volume=trade.volume,
                 result=status,
+                explicit_pnl_usd=pnl_usd,
                 balance=bal,
                 equity=eq,
             )
             self._sync_risk_state_to_panel()
+
+        if self.learning_journal is not None and trade.learning_id:
+            if status == "closed-unknown":
+                self.learning_journal.record_close(
+                    trade.learning_id,
+                    exit_price=None,
+                    pnl_usd=None,
+                    outcome="unknown",
+                    close_reason=reason,
+                    status="unknown",
+                )
+            else:
+                if status == "closed-tp" or (pnl_usd is not None and pnl_usd > 1e-6):
+                    outcome = "win"
+                elif status in ("closed-sl", "closed-stagnation") or (pnl_usd is not None and pnl_usd < -1e-6):
+                    outcome = "loss"
+                else:
+                    outcome = "breakeven" if pnl_usd == 0 else "closed"
+                self.learning_journal.record_close(
+                    trade.learning_id,
+                    exit_price=price,
+                    pnl_usd=pnl_usd,
+                    outcome=outcome,
+                    close_reason=reason,
+                    status="closed",
+                )
+
         self.journal.record(
             "close",
             result=status,
@@ -432,6 +589,7 @@ class TradeEngine:
             sl=trade.sl,
             volume=trade.volume,
             close_price=price,
+            pnl_usd=pnl_usd,
         )
         self.state.set_trade_info("No open trade")
         if status == "closed-tp":
@@ -570,18 +728,61 @@ class TradeEngine:
                 current_positions=current_positions,
             )
 
-    def reconcile_positions(self) -> Trade | None:
+    def reconcile_positions(self, *, periodic: bool = False, last_price: float | None = None) -> Trade | None:
         """
-        Reconciles local active_trade against Exness open positions after startup or reconnect.
-        Never duplicates trades; recovers unprotected positions with alert/TP-SL check.
+        Reconciles local active_trade & learning_journal against Exness open positions.
+        If panel cannot be read, records 'unknown' instead of guessing 'closed' or 'profit'.
         """
-        positions = self.terminal.get_open_positions()
+        readable, positions, err = self._fetch_positions_status()
+        if not readable:
+            msg = f"Exness panel unreadable ({err or 'DOM missing'}) - trade status UNKNOWN"
+            if self.active_trade is not None and self.learning_journal is not None and self.active_trade.learning_id:
+                self.learning_journal.mark_verification(
+                    self.active_trade.learning_id, verified=None, note=msg, status="unknown"
+                )
+            elif self.learning_journal is not None:
+                for entry in self.learning_journal.open_entries():
+                    self.learning_journal.record_close(
+                        entry["trade_id"],
+                        exit_price=None,
+                        pnl_usd=None,
+                        outcome="unknown",
+                        close_reason=msg,
+                        status="unknown",
+                    )
+            self.journal.record("reconcile_unknown", reason=err or "panel_unreadable", periodic=periodic)
+            self.state.set_status("Exness panel unreadable - trade status UNKNOWN", is_alert=True)
+            return self.active_trade
+
         if not positions:
             if self.active_trade is not None:
-                last_p = self.terminal.get_mid_price()
+                last_p = last_price if last_price is not None else self.terminal.get_mid_price()
                 status, reason = self._classify_live_close(self.active_trade, last_p)
                 self._close(self.active_trade, status, f"{reason} (reconciled)", last_p)
-                self.journal.record("reconcile", action="cleared_closed", status=status)
+                self.journal.record("reconcile", action="cleared_closed", status=status, periodic=periodic)
+            elif self.learning_journal is not None:
+                stale_open = self.learning_journal.open_entries()
+                if stale_open:
+                    last_p = last_price if last_price is not None else self.terminal.get_mid_price()
+                    for rec in stale_open:
+                        ep = float(rec.get("entry_price", 0.0) or 0.0)
+                        vol = float(rec.get("lot_size", 0.01) or 0.01)
+                        side_r = str(rec.get("side", "buy")).lower()
+                        pnl = None
+                        out = "closed"
+                        if last_p is not None and ep > 0:
+                            pts = (float(last_p) - ep) if side_r == "buy" else (ep - float(last_p))
+                            pnl = round(pts * vol * 100.0, 2)
+                            out = "win" if pnl > 1e-6 else ("loss" if pnl < -1e-6 else "breakeven")
+                        self.learning_journal.record_close(
+                            rec["trade_id"],
+                            exit_price=last_p,
+                            pnl_usd=pnl,
+                            outcome=out,
+                            close_reason="reconciled closed in Exness panel",
+                            status="closed",
+                        )
+                    self.journal.record("reconcile", action="cleared_stale_memory", count=len(stale_open))
             return None
 
         pos = positions[0]
@@ -759,7 +960,16 @@ class TradeEngine:
                         pass
 
             if live_mode:
-                live_pos = self.terminal.get_open_positions()
+                readable, live_pos, err = self._fetch_positions_status()
+                if not readable:
+                    if self.learning_journal is not None and trade.learning_id:
+                        self.learning_journal.mark_verification(
+                            trade.learning_id, verified=None, note=f"unknown ({err or 'unreadable'})", status="unknown"
+                        )
+                    self.journal.record("reconcile_unknown", side=trade.side, entry=trade.entry, reason=err or "unreadable")
+                    self.state.set_status("Exness panel unreadable - open trade status UNKNOWN", is_alert=True)
+                    self._sleep_interruptible(self.poll_seconds)
+                    continue
                 if not live_pos:
                     status, reason = self._classify_live_close(trade, last_price)
                     return self._close(trade, status, reason, last_price)

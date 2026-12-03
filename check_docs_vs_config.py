@@ -1,0 +1,134 @@
+"""Verifies that README.md and DESIGN.md match config.yaml (Single Source of Truth)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+from config_loader import load_config
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def _pct_tokens(val: float) -> tuple[str, ...]:
+    pct = val * 100.0 if val <= 1.0 else val
+    rounded = int(round(pct))
+    return (f"{pct:.1f}%", f"{rounded}%", f"{val}")
+
+
+def _contains_any(text: str, tokens: tuple[str, ...]) -> bool:
+    low = text.lower()
+    return any(tok.lower() in low for tok in tokens)
+
+
+def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
+    """Compares key settings in config.yaml against README.md and DESIGN.md."""
+    cfg_path = project_root / "config.yaml"
+    cfg: dict[str, Any] = load_config(cfg_path)
+    errors: list[str] = []
+
+    docs: dict[str, str] = {}
+    for name in ("README.md", "DESIGN.md"):
+        p = project_root / name
+        if not p.exists():
+            errors.append(f"Missing documentation file: {name}")
+        else:
+            docs[name] = p.read_text(encoding="utf-8")
+
+    if not docs:
+        return errors
+
+    trading = cfg.get("trading", {})
+    risk = cfg.get("risk", {})
+    lots = risk.get("lots", {})
+    nf = cfg.get("news_filter", {})
+    tts = cfg.get("tts", {})
+    voice = cfg.get("voice", {})
+    strat = cfg.get("strategy", {})
+
+    # 1) Strategy & max_spread
+    strat_name = str(strat.get("name", "liquidity_trap"))
+    max_spread = f"{float(trading.get('max_spread', 0.60)):.2f}"
+    # 2) TP/SL fidelity + trailing 50% -> 30% + historical pre-strict 25% BE
+    fidelity = str(trading.get("tpsl_fidelity", "strict")).lower()
+    trail_trig = _pct_tokens(float(trading.get("trailing_trigger_pct", 0.50)))
+    trail_lock = _pct_tokens(float(trading.get("trailing_lock_pct", 0.30)))
+    be_trig = _pct_tokens(float(trading.get("breakeven_trigger_pct", 0.25)))
+    # 3) Risk gate & lots
+    dl_pct = float(risk.get("daily_loss_limit_pct", 3.0))
+    dd_pct = float(risk.get("equity_drawdown_lock_pct", 5.0))
+    dl_tokens = (f"{dl_pct:.1f}%", f"{int(round(dl_pct))}%")
+    dd_tokens = (f"{dd_pct:.1f}%", f"{int(round(dd_pct))}%")
+    # 4) News window + fail_closed
+    mb = str(int(nf.get("minutes_before", 15)))
+    ma = str(int(nf.get("minutes_after", 30)))
+    nf_curr = str((nf.get("currencies") or ["USD"])[0])
+    nf_impact = str(nf.get("impact", "High"))
+    nf_fail_closed = bool(nf.get("fail_closed", True))
+    # 5) Voice
+    tts_voice = str(tts.get("voice", "ur-PK-AsadNeural"))
+    mic_def = str(voice.get("mic_default", "off")).lower()
+
+    for doc_name, txt in docs.items():
+        low = txt.lower()
+        for level in ("Normal", "Medium", "High", "Low"):
+            lot_str = f"{float(lots.get(level, 0.01)):.2f}"
+            if level.lower() not in low or lot_str not in txt:
+                errors.append(f"{doc_name}: missing or mismatched risk lot for {level} ({lot_str})")
+
+        if strat_name not in low:
+            errors.append(f"{doc_name}: missing active strategy '{strat_name}'")
+        if fidelity not in low:
+            errors.append(f"{doc_name}: missing tpsl_fidelity '{fidelity}'")
+        if not _contains_any(txt, trail_trig) or not _contains_any(txt, trail_lock):
+            errors.append(
+                f"{doc_name}: trailing trigger/lock ({trail_trig[0]}/{trail_lock[0]}) does not match config.yaml"
+            )
+        if not _contains_any(txt, be_trig):
+            errors.append(f"{doc_name}: missing pre-strict breakeven note ({be_trig[0]})")
+
+        if dl_pct > 0:
+            if not _contains_any(txt, dl_tokens):
+                errors.append(f"{doc_name}: missing daily_loss_limit_pct ({dl_tokens[0]})")
+            if re.search(r"daily\s+loss\s+limit[^.\n]{0,40}nahi\s+lagana", low):
+                errors.append(f"{doc_name}: stale claim 'Daily loss limit: Nahi lagana' contradicts config.yaml ({dl_pct}%)")
+
+        if dd_pct > 0 and not _contains_any(txt, dd_tokens):
+            errors.append(f"{doc_name}: missing equity_drawdown_lock_pct ({dd_tokens[0]})")
+
+        if nf_curr.lower() not in low or nf_impact.lower() not in low or mb not in txt or ma not in txt:
+            errors.append(f"{doc_name}: news_filter window ({nf_curr} {nf_impact} -{mb}/+{ma}m) mismatch")
+
+        if nf_fail_closed and re.search(r"fail_closed\s*:\s*false", low):
+            errors.append(f"{doc_name}: stale 'fail_closed: false' contradicts config.yaml (fail_closed: true)")
+
+        if tts_voice not in txt:
+            errors.append(f"{doc_name}: missing active TTS voice '{tts_voice}'")
+
+        if mic_def == "off" and "off" not in low:
+            errors.append(f"{doc_name}: missing mic_default 'off'")
+
+        if max_spread not in txt and doc_name == "DESIGN.md":
+            errors.append(f"{doc_name}: missing max_spread '{max_spread}'")
+
+        if doc_name == "README.md" and "learning_journal" not in low:
+            errors.append("README.md: missing learning_journal memory documentation")
+
+    return errors
+
+
+def main() -> int:
+    errs = check_docs_vs_config(PROJECT_ROOT)
+    if errs:
+        print("[FAIL] Docs vs config.yaml mismatch:")
+        for err in errs:
+            print(f"  - {err}")
+        return 1
+    print("OK - README.md and DESIGN.md match config.yaml")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

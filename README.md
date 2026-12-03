@@ -69,7 +69,9 @@
   - **Mic is OFF by default (`mic_default: "off"`)** so the agent stays completely silent until you turn Mic ON using either the circular Mic icon in the header, the `Mic (Input)` toggle, or the **`Call`** button inside Chat.
   - Offline local **Whisper (`faster-whisper small`, fallback `base`)** listens with noise suppression, `1200ms` pause tolerance (survives mid-sentence breaths), and asks confirmation (`"Aap ne ye kaha tha ke '...'?"`) whenever speech confidence is low instead of guessing.
 - **Header `Chat` Pill:** Opens/closes the synced Live Chat drawer without interrupting voice or trading. Typed questions and spoken voice turns share the same AI conversation, tools (live price, time, news, weather, web search, read-only project inspection), and history. Any user chat message immediately stops background commentary and enforces a `60s` quiet window before commentary resumes.
-- **`News Filter (USD High -15/+30m)` & `Qamar AI Advisor`:** Automatically avoids trading during USD High-impact news windows. Every trade opens with attached TP & SL verified on the broker row. In `tpsl_fidelity: "strict"` mode (current default), premature 25% breakeven pulls are skipped and SL trails automatically only at `>=50%` profit (`trailing_lock_pct: 0.30`) after numeric confirmation on the Exness row *(historical pre-strict logs in `trades_log.jsonl` from 2026-11-30 / 2026-12-01 recorded 25% BE runs before strict mode was enabled)*.
+- **Trade Memory (`learning_journal`):** Records every opened and closed trade (`symbol`, `side`, `lot_size`, `entry_price`, `tp`, `sl`, `exit_price`, `pnl_usd`, `signal_reason`, `ai_confidence`, `news_status`, `spread`) isolated per Exness **`account_id`** (`learning_journal_<account>.jsonl`), warns with an advisory caution if the same setup lost 2+ times recently (without opening or blocking trades on its own), verifies every entry in the Exness panel (`verified_in_terminal` / `MISMATCH`), reconciles every `60s` (`reconcile_interval_seconds: 60`), checks account ID every `300s` (`5m`), marks `"unknown"` if the panel is unreadable, rescans DOM controls on layout updates (`dom_retry_wait_seconds: 1.0`), and uses Fail-Safe gates (`news_filter.fail_closed: true` with `30m` safe pause, missing spread/price/balance `WAIT`, corrupt config paused on `0.01` defaults).
+- **Active Strategy (`strategy.name: "liquidity_trap"`, Unchanged):** Pure price action on `XAU/USD` (`M1`/`M5`/`M15`/`M30`/`1H` sweep, double trap, fake retest, break-and-retest, un-enticed reversal) with `Decision Controller -> Risk Gate -> Execution` safety flow.
+- **`News Filter (USD High -15/+30m)` & `Qamar AI Advisor`:** Automatically avoids trading during USD High-impact news windows (`fail_closed: true`: pauses `30m` if ForexFactory fails instead of guessing, with `max_spread: 0.60`). Every trade opens with attached TP & SL verified on the broker row. In `tpsl_fidelity: "strict"` mode (current default), premature 25% breakeven pulls are skipped and SL trails automatically only at `>=50%` profit (`trailing_lock_pct: 0.30`) after numeric confirmation on the Exness row *(historical pre-strict logs in `trades_log.jsonl` from 2026-11-30 / 2026-12-01 recorded 25% BE runs before strict mode was enabled)*.
 - **Deterministic Risk Safety Gate (`Risk` button & Manual `Reset` button):**
   - Enforces **veto-only** protection (strategy/signals remain unchanged, and Qamar AI cannot override risk rules or pass invalid JSON):
     - **Daily Loss Limit (`3.0%` default, configurable):** Monitors realized + floating P/L, resets daily counters per `Asia/Karachi` midnight (`daily_reset_hour: 0`), blocks new entries when breached while leaving open TP/SL untouched.
@@ -100,6 +102,10 @@ diagnose.bat
 or:
 ```bat
 .venv\Scripts\python.exe tests/test_logic.py
+```
+and verify docs match `config.yaml`:
+```bat
+.venv\Scripts\python.exe check_docs_vs_config.py
 ```
 
 ---

@@ -8,6 +8,7 @@ terminal:
   # NOTE: login ke baad is folder ko kisi se share/copy
   # mat karo - is mein tumhara live Exness session hota hai.
   browser_profile_dir: "qamar-browser"
+  dom_retry_wait_seconds: 1.0  # DOM locator retry waqfa (3 retries @ 1s)
 
 agent_name: "Qamar AI agent FX"
 
@@ -17,6 +18,8 @@ trading:
   auto_start: true             # automatically start trading loop on launch (zero manual clicks)
   trade_cooldown_seconds: 10   # short cooldown between consecutive trades
   poll_seconds: 2              # open trade ki check ka waqfa
+  reconcile_interval_seconds: 60 # har 60s Exness panel se open trades match kare
+  account_check_interval_seconds: 300 # har 5 min terminal account number verify kare
   max_spread: 0.60             # skip entry if broker bid/ask spread exceeds 0.60 Gold units
 
   # TP / SL ki fallback doori - price units mein (Gold).
@@ -94,7 +97,7 @@ news_filter:
   impact: "High"
   calendar_url: "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
   refresh_minutes: 60
-  fail_closed: false
+  fail_closed: true            # calendar fail ho to 30m fail-safe pause (andha trade nahi)
 
 voice:
   enabled: true

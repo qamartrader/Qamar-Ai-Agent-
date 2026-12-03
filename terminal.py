@@ -84,6 +84,12 @@ class ExnessTerminal:
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self._attached: bool = False
+        self.dom_retry_wait_seconds: float = float(term_cfg.get("dom_retry_wait_seconds", 1.0))
+        self.page_change_log_path: Path = PROJECT_ROOT / "page_changes.jsonl"
+        self.last_account_id: str | None = None
+        self.last_positions_readable: bool = True
+        self.last_positions_error: str | None = None
+        self.last_page_change: str | None = None
 
     def _try_attach(self) -> bool:
         """Pehle se chal rahe Qamar browser se judne ki koshish karta hai."""
@@ -284,6 +290,54 @@ class ExnessTerminal:
             page.locator(f"text={cap}"),
         ]
 
+    def _log_page_change(self, event: str, detail: str, **fields: Any) -> None:
+        from datetime import datetime
+        import json
+
+        self.last_page_change = f"{event}: {detail}"
+        rec = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "event": event,
+            "detail": detail,
+            "url": (self._page.url if self._page is not None and not self._page.is_closed() else ""),
+            **fields,
+        }
+        try:
+            with self.page_change_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _rescan_trade_button(self, page: Page, side_clean: str) -> Locator | None:
+        """Full DOM rescan fallback when known Buy/Sell selectors fail after a page update."""
+        candidates = [
+            page.locator("button"),
+            page.locator("[role='button']"),
+            page.locator("[data-test*='order' i], [data-test*='trade' i]"),
+        ]
+        for group in candidates:
+            try:
+                cnt = min(40, group.count())
+                for idx in range(cnt):
+                    loc = group.nth(idx)
+                    if not loc.is_visible():
+                        continue
+                    txt = self._read_row_text(loc)
+                    low = txt.lower()
+                    if any(skip in low for skip in ("confirm", "cancel", "place order", "close")):
+                        continue
+                    price_val = _parse_number(txt)
+                    if side_clean in low and price_val is not None and price_val >= 100.0:
+                        self._log_page_change(
+                            "selector_fallback",
+                            f"Recovered {side_clean.upper()} button via DOM rescan",
+                            side=side_clean,
+                        )
+                        return loc
+            except Exception:
+                continue
+        return None
+
     def find_trade_button(self, side: str, *, retries: int = LOCATE_RETRIES) -> Locator:
         """Har action se pehle Buy/Sell button ko fresh dhoondhta aur price tasdeeq karta hai."""
         page = self._require_page()
@@ -291,6 +345,7 @@ class ExnessTerminal:
         if side_clean not in ("buy", "sell"):
             raise ValueError(f"Invalid side: {side}")
 
+        wait_s = max(0.2, float(getattr(self, "dom_retry_wait_seconds", 1.0)))
         for attempt in range(max(1, retries)):
             for strategy in self._trade_button_strategies(page, side_clean):
                 try:
@@ -305,9 +360,20 @@ class ExnessTerminal:
                 except Exception:
                     continue
             if attempt < retries - 1:
-                time.sleep(LOCATE_RETRY_WAIT_S)
+                time.sleep(wait_s)
 
-        raise ControlNotFoundError(f"STOPPED - {side_clean.capitalize()} button not found.")
+        rescanned = self._rescan_trade_button(page, side_clean)
+        if rescanned is not None:
+            return rescanned
+
+        self._log_page_change(
+            "layout_changed_paused",
+            f"{side_clean.capitalize()} button missing after {retries} retries + DOM rescan",
+            side=side_clean,
+        )
+        raise ControlNotFoundError(
+            f"STOPPED - Exness page layout changed ({side_clean.capitalize()} button not found)."
+        )
 
     def _label_input_strategies(self, page: Page, label: str) -> list[Locator]:
         pattern = re.compile(re.escape(label), re.IGNORECASE)
@@ -340,9 +406,38 @@ class ExnessTerminal:
             strategies.insert(2, page.locator(data_test_map[lower]))
         return strategies
 
+    def _rescan_input_near_label(self, page: Page, label: str) -> Locator | None:
+        """Scans visible input elements for matching placeholder/aria-label/nearby text."""
+        lower = label.lower()
+        inputs = page.locator("input")
+        try:
+            cnt = min(40, inputs.count())
+            for idx in range(cnt):
+                inp = inputs.nth(idx)
+                try:
+                    if not inp.is_visible():
+                        continue
+                    meta = " ".join(
+                        str(inp.get_attribute(attr) or "")
+                        for attr in ("aria-label", "placeholder", "name", "data-test")
+                    ).lower()
+                    if lower in meta:
+                        self._log_page_change(
+                            "selector_fallback",
+                            f"Recovered '{label}' input via DOM rescan",
+                            label=label,
+                        )
+                        return inp
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
     def _find_input_near_label(self, label: str, *, retries: int = LOCATE_RETRIES) -> Locator:
         """Volume / TP / SL ke liye label ke paas wala input field fresh dhoondhta hai."""
         page = self._require_page()
+        wait_s = max(0.2, float(getattr(self, "dom_retry_wait_seconds", 1.0)))
         for attempt in range(max(1, retries)):
             for strategy in self._label_input_strategies(page, label):
                 try:
@@ -351,8 +446,18 @@ class ExnessTerminal:
                 except Exception:
                     continue
             if attempt < retries - 1:
-                time.sleep(LOCATE_RETRY_WAIT_S)
-        raise ControlNotFoundError(f"{label} input field not found.")
+                time.sleep(wait_s)
+
+        rescanned = self._rescan_input_near_label(page, label)
+        if rescanned is not None:
+            return rescanned
+
+        self._log_page_change(
+            "layout_changed_paused",
+            f"Input '{label}' missing after {retries} retries + DOM rescan",
+            label=label,
+        )
+        raise ControlNotFoundError(f"{label} input field not found (page layout may have changed).")
 
     def _find_first_available_input(self, labels: list[str]) -> Locator:
         last_err: Exception | None = None
@@ -428,6 +533,42 @@ class ExnessTerminal:
     def get_equity(self) -> float | None:
         """Page par Equity wali patti se current equity nikalta hai; na mile to None."""
         return self.get_account_metrics().get("equity")
+
+    def get_account_id(self) -> str | None:
+        """Reads active Exness account number (#XXXXXXX) freshly from terminal DOM."""
+        page = self._require_page()
+        selectors = [
+            "[data-test*='account' i]",
+            "[class*='account' i]",
+            "header",
+        ]
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = min(8, loc.count())
+                for idx in range(cnt):
+                    txt = _strip_bidi(self._read_row_text(loc.nth(idx)))
+                    m = re.search(r"#\s*(\d{5,14})", txt) or re.search(
+                        r"(?:account|demo|real|mt[45]|standard|zero)[^\d#]{0,16}#?\s*(\d{5,14})",
+                        txt,
+                        re.IGNORECASE,
+                    )
+                    if m:
+                        acc = f"#{m.group(1)}"
+                        self.last_account_id = acc
+                        return acc
+            except Exception:
+                continue
+        try:
+            body_text = _strip_bidi(page.locator("body").inner_text(timeout=2000))
+            m = re.search(r"#\s*(\d{6,14})", body_text)
+            if m:
+                acc = f"#{m.group(1)}"
+                self.last_account_id = acc
+                return acc
+        except Exception:
+            pass
+        return self.last_account_id
 
     def _read_row_text(self, row: Locator) -> str:
         try:
@@ -588,6 +729,8 @@ class ExnessTerminal:
                         }
                     )
                 if positions:
+                    self.last_positions_readable = True
+                    self.last_positions_error = None
                     return positions
 
             try:
@@ -603,12 +746,16 @@ class ExnessTerminal:
                             "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])"
                         )
                         if retry_rows.count() == 0:
+                            self.last_positions_readable = True
+                            self.last_positions_error = None
                             return [{"raw": f"{self.symbol} open ({int(badge_num)})", "numbers": [], "has_tp": False, "has_sl": False}]
                         for r_idx in range(retry_rows.count()):
                             r_txt = self._read_row_text(retry_rows.nth(r_idx))
                             if self.symbol_key in r_txt.upper():
                                 positions.append({"raw": _strip_bidi(r_txt).strip(), "numbers": _parse_all_numbers(r_txt)})
                         if positions:
+                            self.last_positions_readable = True
+                            self.last_positions_error = None
                             return positions
             except Exception:
                 pass
@@ -624,9 +771,29 @@ class ExnessTerminal:
                             "numbers": _parse_all_numbers(row_text),
                         }
                     )
-        except Exception:
+            no_orders_any = page.locator("[data-test='portfolio_no_orders'], [id$='-panel-open'], table")
+            if no_orders_any.count() == 0 and not positions:
+                self.last_positions_readable = False
+                self.last_positions_error = "Open positions panel/table DOM not found"
+                self._log_page_change("panel_unreadable", self.last_positions_error)
+            else:
+                self.last_positions_readable = True
+                self.last_positions_error = None
+        except Exception as exc:
+            self.last_positions_readable = False
+            self.last_positions_error = str(exc)
+            self._log_page_change("panel_unreadable", f"Open positions read failed: {exc}")
             return []
         return positions
+
+    def get_open_positions_status(self) -> dict[str, Any]:
+        """Returns {'readable': bool, 'positions': list, 'error': str | None} cleanly."""
+        pos = self.get_open_positions()
+        return {
+            "readable": bool(self.last_positions_readable),
+            "positions": pos,
+            "error": self.last_positions_error,
+        }
 
     def _fill_and_verify(
         self,
