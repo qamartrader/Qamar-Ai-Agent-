@@ -11,6 +11,14 @@
 > **Demo First, Live Later:**  
 > Always test on a **Demo** Exness account first. Qamar AI agent FX trades whichever Exness account is signed into **Qamar browser** (`qamar-browser/`). Switch to Live only after you have verified everything on Demo.
 
+> [!IMPORTANT]
+> **🔑 NVIDIA API Key Setup Guide (Highlighted Quick Start):**  
+> Qamar AI Advisor aur Voice Chat chalane ke liye aap ko apni **free NVIDIA API Key** (`build.nvidia.com`) lagani hoti hai:  
+> 1. **`https://build.nvidia.com`** khol kar free account sign in / verify karein.  
+> 2. **Get API Key → Generate Key** par click karke apni private key (`nvapi-...` se shuru hoti hai) copy karein.  
+> 3. **`run_agent.bat`** chalayein, panel par **`AI Key`** button dabaein, key paste karein aur **`Save Key`** par click karein *(ye local **`ai_key.txt`** mein save hoti hai — GitHub par kabhi upload nahi hoti)*.  
+> *Full step-by-step setup neeche [Section 3](#3-first-time-login--nvidia-api-key-setup-highlighted) mein dekhein.*
+
 ---
 
 ## 1. Requirements
@@ -48,16 +56,30 @@
 
 ---
 
-## 3. First-Time Login & AI Key Setup
+## 3. First-Time Login & NVIDIA API Key Setup (Highlighted)
 
 1. **Log into Exness inside Qamar browser:**
    - Double-click **`qamar_browser.bat`**.
    - Log into your Exness account manually and open the **XAU/USD** chart on **Exness Web Terminal**.
    - Close Qamar browser cleanly — your login session stays saved inside your local `qamar-browser/` folder (gitignored, never pushed to GitHub).
 
-2. **Add your private Qamar AI Key:**
-   - Double-click **`run_agent.bat`** to open the **Qamar AI agent FX** 3D Liquid Glass panel.
-   - Click the **`AI Key`** button in the `CONTROLS` card and paste your private key (saved locally to `ai_key.txt`, also gitignored).
+2. **🔑 Get & Add Your NVIDIA API Key (`build.nvidia.com`):**
+
+   > [!TIP]
+   > **Step-by-Step NVIDIA API Key Setup (`NVIDIA Nemotron` for Qamar AI & Live Voice Q&A):**
+   > 1. **Open NVIDIA Build:** Go to [**https://build.nvidia.com**](https://build.nvidia.com) in Chrome and click **Login / Sign In** (you can sign in free with Google or an NVIDIA account).
+   > 2. **Select Model & Generate Key:** Open any Nemotron model page (configured default: `nvidia/nemotron-3.5-super-vl-120b-a12b`), click **Get API Key** (or top-right profile → **API Keys**) → **Generate Key**.
+   > 3. **Copy Your Key:** Copy the generated token immediately (it begins with `nvapi-...`). Keep it private!
+   > 4. **Paste into Qamar Panel (`Recommended`):**
+   >    - Double-click **`run_agent.bat`** to open the **Qamar AI agent FX** 3D Liquid Glass panel.
+   >    - Click the **`AI Key`** button in the **`CONTROLS`** card.
+   >    - Paste your `nvapi-...` key and click **`Save Key`**.
+   >    - It writes securely to local **`ai_key.txt`** (automatically gitignored — never pushed to GitHub) and displays masked (`***...XXXX`).
+   > 5. **Alternative (Windows Environment Variable):** Instead of the panel dialog, you may set `NVIDIA_API_KEY` (or `QAMAR_AI_API_KEY`) in Windows Environment Variables.
+   > 6. **Without a Key (Offline Mode):** AI Advisor pauses/stays inactive when `ai_key.txt` is empty, while local Voice (Asad Edge TTS + Whisper) and Strategy Engine keep full Fail-Safe protection.
+
+   > [!CAUTION]
+   > **Never share or upload `ai_key.txt`** (or paste your real key into GitHub, screenshots, or chat). Always regenerate a new key at **`build.nvidia.com`** if accidentally exposed.
 
 ---
 

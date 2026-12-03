@@ -1019,7 +1019,11 @@ class RiskPanel:
         key_var = tk.StringVar()
         entry = tk.Entry(card, textvariable=key_var, show="*", font=("Segoe UI", 10), bg="#ffffff", relief="solid", bd=1)
         entry.pack(fill="x", padx=12, pady=(0, 6))
-        msg_lbl = tk.Label(card, text="Paste your Qamar AI API key above and click Save Key.", bg="#f0f7ff", fg="#64748b", font=("Segoe UI", 8))
+        msg_lbl = tk.Label(
+            card,
+            text="1) Get free key from your AI portal -> 2) Paste above -> 3) Click Save Key (README Sec 3).",
+            bg="#f0f7ff", fg="#1d4ed8", font=("Segoe UI", 8, "bold"),
+        )
         msg_lbl.pack(anchor="w", padx=12, pady=(0, 8))
 
         def _save() -> None:
@@ -1061,7 +1065,8 @@ class RiskPanel:
             "======================================\n\n"
             "1. SETUP & TERMINAL CONNECTION\n"
             "   - Keep Exness Web Terminal open on XAU/USD inside Qamar Chrome.\n"
-            "   - Paste your private key via the 'AI Key' button to enable Qamar AI.\n\n"
+            "   - Get your free Qamar AI key (see README Section 3 Setup Guide), click the\n"
+            "     'AI Key' button, paste it, and press 'Save Key' (stored in ai_key.txt).\n\n"
             "2. RISK LEVEL & DETERMINISTIC RISK GATE\n"
             "   - Risk Level: Normal (0.01 lot), Medium (0.02), High (0.03), Low (TBD).\n"
             "   - Click 'Risk' to configure Daily Loss Limit % (3% default, Asia/Karachi reset),\n"
