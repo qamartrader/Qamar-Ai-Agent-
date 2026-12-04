@@ -149,7 +149,7 @@ class RiskPanel:
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self._sync_controls()
         self.root.after(400, self._refresh_status)
-        self.root.after(120, self._drain_chat_queue)
+        self.root.after(40, self._drain_chat_queue)
 
     def _apply_windows_glass_chrome(self) -> None:
         try:
@@ -993,7 +993,7 @@ class RiskPanel:
             self._render_chat_entry(item)
         try:
             if self.root.winfo_exists():
-                self.root.after(120, self._drain_chat_queue)
+                self.root.after(40, self._drain_chat_queue)
         except Exception:
             pass
 

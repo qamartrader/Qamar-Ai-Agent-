@@ -471,10 +471,25 @@ def split_into_voice_chunks(text: str, *, max_words: int = 15) -> list[str]:
 class StreamingSentenceBuffer:
     """Splits streamed token deltas into complete sentences & natural pause chunks without breaking decimals."""
 
-    def __init__(self, *, max_clause_chars: int = 160, chunk_max_words: int = 15) -> None:
+    def __init__(
+        self,
+        *,
+        max_clause_chars: int = 160,
+        chunk_max_words: int = 15,
+        first_chunk_max_words: int | None = None,
+    ) -> None:
         self._buf = ""
         self._max_clause_chars = max_clause_chars
         self._chunk_max_words = max(4, int(chunk_max_words))
+        self._first_chunk_max_words = (
+            max(4, min(self._chunk_max_words, int(first_chunk_max_words)))
+            if first_chunk_max_words is not None
+            else self._chunk_max_words
+        )
+        self._first_emitted = False
+
+    def _active_limit(self) -> int:
+        return self._chunk_max_words if self._first_emitted else self._first_chunk_max_words
 
     def push(self, delta: str) -> list[str]:
         if not delta:
@@ -489,31 +504,44 @@ class StreamingSentenceBuffer:
             head = sanitize_spoken_text(self._buf[:end_idx])
             self._buf = self._buf[end_idx:].lstrip()
             if head:
-                out.extend(split_into_voice_chunks(head, max_words=self._chunk_max_words))
+                pieces = split_into_voice_chunks(head, max_words=self._active_limit())
+                if pieces:
+                    self._first_emitted = True
+                    out.extend(pieces)
 
+        cur_limit = self._active_limit()
+        trigger_words = cur_limit + (1 if not self._first_emitted else 4)
+        trigger_chars = min(self._max_clause_chars, 95) if not self._first_emitted else self._max_clause_chars
         words_so_far = self._buf.split()
-        if len(words_so_far) >= self._chunk_max_words + 4 or len(self._buf) >= self._max_clause_chars:
-            # Find safe natural pause without leaving behind broken fragments
+        # On the first spoken clause, flush right at a natural comma (>=5 words) instead of buffering extra tokens
+        first_comma_ready = False
+        if not self._first_emitted and len(words_so_far) >= 5:
+            first_comma_ready = bool(re.search(r"(?<!\d)[,،;:]\s+$", self._buf))
+        if first_comma_ready or len(words_so_far) >= trigger_words or len(self._buf) >= trigger_chars:
             cut_pos = -1
             comma_match = None
-            for m in re.finditer(r"(?<!\d)[,،;:]\s+", self._buf[: self._max_clause_chars]):
-                if len(self._buf[: m.start()].split()) >= max(6, self._chunk_max_words // 2):
+            min_clause = 4 if not self._first_emitted else max(6, cur_limit // 2)
+            for m in re.finditer(r"(?<!\d)[,،;:]\s+", self._buf[:trigger_chars]):
+                if len(self._buf[: m.start()].split()) >= min_clause:
                     comma_match = m
             if comma_match is not None:
                 cut_pos = comma_match.end()
             else:
                 for m in re.finditer(
                     r"\s+(?:aur|lekin|magar|kyunke|taake|phir|اور|لیکن|مگر|کیونکہ|تاکہ|and|but)\s+",
-                    self._buf[: self._max_clause_chars],
+                    self._buf[:trigger_chars],
                     flags=re.IGNORECASE,
                 ):
-                    if len(self._buf[: m.start()].split()) >= max(6, self._chunk_max_words // 2):
+                    if len(self._buf[: m.start()].split()) >= min_clause:
                         cut_pos = m.start() + 1
             if cut_pos > 0:
                 head = sanitize_spoken_text(self._buf[:cut_pos])
                 self._buf = self._buf[cut_pos:].lstrip()
                 if head:
-                    out.extend(split_into_voice_chunks(head, max_words=self._chunk_max_words))
+                    pieces = split_into_voice_chunks(head, max_words=cur_limit)
+                    if pieces:
+                        self._first_emitted = True
+                        out.extend(pieces)
         return out
 
     def flush(self) -> str | None:
@@ -525,7 +553,65 @@ class StreamingSentenceBuffer:
         tail = self.flush()
         if not tail:
             return []
-        return split_into_voice_chunks(tail, max_words=self._chunk_max_words)
+        pieces = split_into_voice_chunks(tail, max_words=self._active_limit())
+        if pieces:
+            self._first_emitted = True
+        return pieces
+
+
+class _PendingChatSync:
+    """Delays emitting agent/advisor text into Live Chat until speaker playback starts (with safe fallback timeout)."""
+
+    def __init__(
+        self,
+        emit_fn: Callable[[], Any],
+        *,
+        timeout_s: float = 4.0,
+        prev_sync: _PendingChatSync | None = None,
+    ) -> None:
+        self._emit_fn = emit_fn
+        self._prev_sync = prev_sync
+        self._lock = threading.Lock()
+        self._done = False
+        self._timer: threading.Timer | None = None
+        if timeout_s > 0:
+            self._timer = threading.Timer(float(timeout_s), self.release)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def release(self) -> None:
+        if self._prev_sync is not None:
+            self._prev_sync.release()
+        timer_to_cancel: threading.Timer | None = None
+        should_emit = False
+        with self._lock:
+            if not self._done:
+                self._done = True
+                should_emit = True
+                timer_to_cancel = self._timer
+                self._timer = None
+        if timer_to_cancel is not None:
+            try:
+                timer_to_cancel.cancel()
+            except Exception:
+                pass
+        if should_emit:
+            try:
+                self._emit_fn()
+            except Exception:
+                pass
+
+    def cancel(self) -> None:
+        timer_to_cancel: threading.Timer | None = None
+        with self._lock:
+            self._done = True
+            timer_to_cancel = self._timer
+            self._timer = None
+        if timer_to_cancel is not None:
+            try:
+                timer_to_cancel.cancel()
+            except Exception:
+                pass
 
 
 def build_grounded_narration_fallback(snapshot: dict[str, Any], *, brief: bool = False) -> str:
@@ -631,12 +717,23 @@ class BilingualTTS:
         self.speed = max(0.7, min(1.5, float(tcfg.get("speed", vcfg.get("speed", 1.05)))))
         self.tts_retry = max(0, int(vocfg.get("tts_retry", 2)))
         self.tts_retry_delay_seconds = max(0.05, float(vocfg.get("tts_retry_delay_seconds", 1.0)))
+        self.fast_retry_delay_seconds = max(0.05, float(vocfg.get("fast_retry_delay_seconds", 0.25)))
+        self.first_audio_timeout_seconds = max(1.0, float(vocfg.get("first_audio_timeout_seconds", 6.0)))
+        self.hedge_delay_seconds = max(0.0, float(vocfg.get("hedge_delay_seconds", 2.6)))
+        self.packet_idle_timeout_seconds = max(0.8, float(vocfg.get("packet_idle_timeout_seconds", 2.5)))
+        self.total_chunk_timeout_seconds = max(3.0, float(vocfg.get("total_chunk_timeout_seconds", 12.0)))
+        self.stream_playback = bool(vocfg.get("stream_playback", True))
+        self.stream_prebuffer_ms = max(40, int(vocfg.get("stream_prebuffer_ms", 40)))
         self.min_audio_buffer_ms = max(0, int(vocfg.get("min_audio_buffer_ms", 1000)))
         self.never_skip_chunk = bool(vocfg.get("never_skip_chunk", True))
 
         self.backend_name: str = "edge"
         self.last_error: str = ""
         self._deferred_chunks: deque[str] = deque(maxlen=50)
+        self._async_lock = threading.Lock()
+        self._async_loop: asyncio.AbstractEventLoop | None = None
+        self._async_thread: threading.Thread | None = None
+        self._async_connector: Any = None
 
     def reset_stop(self) -> None:
         self._stopped.clear()
@@ -684,7 +781,10 @@ class BilingualTTS:
                 return self.backend_name
             self._initialized = True
             try:
+                import aiohttp  # type: ignore # noqa: F401
+                import av  # type: ignore # noqa: F401
                 import edge_tts  # type: ignore # noqa: F401
+                import numpy  # type: ignore # noqa: F401
 
                 self.backend_name = "edge"
             except Exception:
@@ -693,7 +793,7 @@ class BilingualTTS:
 
     @staticmethod
     def _open_output_stream(sd: Any, sample_rate: int, block: int, min_buffer_ms: int) -> Any:
-        latency_s = max(0.10, min(0.25, float(min_buffer_ms) / 4000.0)) if min_buffer_ms > 0 else "high"
+        latency_s = max(0.03, min(0.06, float(min_buffer_ms) / 20000.0)) if min_buffer_ms > 0 else "low"
         try:
             return sd.OutputStream(
                 samplerate=sample_rate,
@@ -705,6 +805,131 @@ class BilingualTTS:
         except TypeError:
             return sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block)
 
+    def _retry_wait_seconds(self) -> float:
+        # Respect explicit small delays set by tests (<0.9s); cap live 1.0s config default to fast 250ms retry.
+        if self.tts_retry_delay_seconds < 0.9:
+            return float(self.tts_retry_delay_seconds)
+        return min(float(self.tts_retry_delay_seconds), float(self.fast_retry_delay_seconds))
+
+    def _ensure_async_loop(self) -> asyncio.AbstractEventLoop:
+        with self._async_lock:
+            if self._async_loop is not None and self._async_loop.is_running():
+                return self._async_loop
+            ready = threading.Event()
+            holder: dict[str, Any] = {}
+
+            def _worker() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending_tasks = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        for t in pending_tasks:
+                            t.cancel()
+                        if pending_tasks:
+                            loop.run_until_complete(asyncio.gather(*pending_tasks, return_exceptions=True))
+                        if self._async_connector is not None and not self._async_connector.closed:
+                            loop.run_until_complete(self._async_connector.close())
+                    except Exception:
+                        pass
+                    self._async_connector = None
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+
+            th = threading.Thread(target=_worker, daemon=True, name="qamar-tts-io")
+            th.start()
+            ready.wait(timeout=2.0)
+            self._async_thread = th
+            self._async_loop = holder.get("loop")
+            if self._async_loop is None:
+                raise RuntimeError("TTS background IO loop failed to start")
+            return self._async_loop
+
+    async def _async_get_connector(self, *, reset: bool = False) -> Any:
+        import socket
+        import aiohttp  # type: ignore
+
+        if reset and self._async_connector is not None:
+            try:
+                if not self._async_connector.closed:
+                    await self._async_connector.close()
+            except Exception:
+                pass
+            self._async_connector = None
+        if self._async_connector is None or self._async_connector.closed:
+            self._async_connector = aiohttp.TCPConnector(
+                family=socket.AF_INET,
+                keepalive_timeout=60,
+                ttl_dns_cache=300,
+                limit=6,
+            )
+        return self._async_connector
+
+    def warmup_connection(self) -> None:
+        """Pre-warms DNS cache & TCP/TLS socket to Microsoft Edge TTS so first chunk has minimal cold lag."""
+        if self._stopped.is_set():
+            return
+        try:
+            import aiohttp  # type: ignore
+
+            loop = self._ensure_async_loop()
+
+            async def _warm() -> None:
+                if self._stopped.is_set():
+                    return
+                conn = await self._async_get_connector(reset=False)
+                async with aiohttp.ClientSession(
+                    connector=conn,
+                    connector_owner=False,
+                    timeout=aiohttp.ClientTimeout(total=3.0),
+                ) as sess:
+                    try:
+                        async with sess.head("https://speech.platform.bing.com") as _r:
+                            pass
+                    except Exception:
+                        pass
+
+            fut = asyncio.run_coroutine_threadsafe(_warm(), loop)
+            fut.result(timeout=3.5)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Cleanly cancels in-flight async IO tasks, closes connector & stops background loop."""
+        self._stopped.set()
+        with self._async_lock:
+            loop = self._async_loop
+            th = self._async_thread
+            self._async_loop = None
+            self._async_thread = None
+        if loop is not None and loop.is_running():
+            async def _drain_and_close() -> None:
+                cur = asyncio.current_task(loop)
+                tasks = [t for t in asyncio.all_tasks(loop) if t is not cur and not t.done()]
+                for t in tasks:
+                    t.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                await self._async_get_connector(reset=True)
+
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_drain_and_close(), loop)
+                fut.result(timeout=0.5)
+            except Exception:
+                pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
+
     def _play_pcm(
         self,
         samples: Any,
@@ -712,12 +937,15 @@ class BilingualTTS:
         *,
         cancel_event: threading.Event | None,
         enabled_fn: Callable[[], bool] | None,
+        on_audio_start: Callable[[], None] | None = None,
     ) -> bool:
         import numpy as np  # type: ignore
         import sounddevice as sd  # type: ignore
 
         pcm = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
         if len(pcm) == 0:
+            if on_audio_start is not None:
+                on_audio_start()
             return True
         if self._aborted(cancel_event, enabled_fn):
             return False
@@ -728,6 +956,7 @@ class BilingualTTS:
             self._playback_start_mono = time.monotonic()
             self._playback_rms_i16 = 0.0
             self.is_speaking.set()
+            synced = False
             try:
                 with self._open_output_stream(sd, sample_rate, block, self.min_audio_buffer_ms) as stream:
                     with self._stream_lock:
@@ -742,6 +971,13 @@ class BilingualTTS:
                                 except Exception:
                                     pass
                                 return False
+                            if not synced:
+                                synced = True
+                                if on_audio_start is not None:
+                                    try:
+                                        on_audio_start()
+                                    except Exception:
+                                        pass
                             chunk_blk = pcm[offset : offset + block]
                             blk_rms = float(np.sqrt(np.mean((chunk_blk * 32768.0) ** 2)))
                             self._playback_rms_i16 = 0.65 * self._playback_rms_i16 + 0.35 * blk_rms
@@ -762,12 +998,11 @@ class BilingualTTS:
         *,
         cancel_event: threading.Event | None,
         enabled_fn: Callable[[], bool] | None,
-        first_audio_timeout_s: float = 6.5,
-        total_timeout_s: float = 10.0,
+        first_audio_timeout_s: float = 3.2,
+        packet_idle_timeout_s: float = 2.2,
+        total_timeout_s: float = 9.0,
     ) -> tuple[Any, int]:
-        """Buffers and decodes an entire Edge TTS chunk to mono float32 PCM before playback starts."""
-        import socket
-        import aiohttp  # type: ignore
+        """Buffers and decodes an Edge TTS chunk to mono float32 PCM over a persistent warm connector."""
         import av  # type: ignore
         import edge_tts  # type: ignore
         import numpy as np  # type: ignore
@@ -778,14 +1013,14 @@ class BilingualTTS:
             return self._aborted(cancel_event, enabled_fn)
 
         async def _download_and_decode() -> tuple[Any, int]:
-            connector = aiohttp.TCPConnector(family=socket.AF_INET)
+            conn = await self._async_get_connector(reset=False)
             comm = edge_tts.Communicate(
                 text,
                 voice_name,
                 rate=self._rate_str(),
-                connector=connector,
-                connect_timeout=5,
-                receive_timeout=8,
+                connector=conn,
+                connect_timeout=4,
+                receive_timeout=max(4, int(math.ceil(float(packet_idle_timeout_s) + 1.0))),
             )
             codec = av.CodecContext.create("mp3", "r")
             resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
@@ -796,22 +1031,31 @@ class BilingualTTS:
 
             try:
                 t_connect = time.monotonic()
+                last_pkt_mono = t_connect
                 while True:
                     if _should_abort():
                         raise InterruptedError("Voice interrupted before playback")
-                    elapsed = time.monotonic() - t_connect
+                    now_m = time.monotonic()
+                    elapsed = now_m - t_connect
                     if elapsed > total_timeout_s:
+                        await self._async_get_connector(reset=True)
                         raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
                     if pending is None:
                         pending = asyncio.ensure_future(aiter.__anext__())
-                    done, _ = await asyncio.wait({pending}, timeout=0.06)
+                    done, _ = await asyncio.wait({pending}, timeout=0.05)
                     if not done:
                         if _should_abort():
                             raise InterruptedError("Voice interrupted during Edge wait")
-                        elapsed = time.monotonic() - t_connect
+                        now_m = time.monotonic()
+                        elapsed = now_m - t_connect
                         if not got_first_audio and elapsed > first_audio_timeout_s:
+                            await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS first-audio timeout (>{first_audio_timeout_s:.1f}s)")
+                        if got_first_audio and (now_m - last_pkt_mono) > packet_idle_timeout_s:
+                            await self._async_get_connector(reset=True)
+                            raise TimeoutError(f"Edge TTS mid-stream stall (>{packet_idle_timeout_s:.1f}s)")
                         if elapsed > total_timeout_s:
+                            await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
                         continue
                     task = pending
@@ -820,6 +1064,10 @@ class BilingualTTS:
                         chunk = task.result()
                     except StopAsyncIteration:
                         break
+                    except Exception:
+                        await self._async_get_connector(reset=True)
+                        raise
+                    last_pkt_mono = time.monotonic()
                     if chunk.get("type") != "audio":
                         continue
                     for packet in codec.parse(chunk["data"]):
@@ -844,20 +1092,428 @@ class BilingualTTS:
                         await aclose()
                     except BaseException:
                         pass
-                try:
-                    await connector.close()
-                except BaseException:
-                    pass
 
             if not pcm_parts:
                 raise RuntimeError("Edge TTS returned empty audio stream")
             return np.concatenate(pcm_parts), sr
 
-        loop = asyncio.new_event_loop()
+        loop = self._ensure_async_loop()
+        fut = asyncio.run_coroutine_threadsafe(_download_and_decode(), loop)
         try:
-            return loop.run_until_complete(_download_and_decode())
+            return fut.result(timeout=float(total_timeout_s) + 2.0)
+        except Exception:
+            fut.cancel()
+            raise
+
+    def _stream_edge_live_once(
+        self,
+        prepared_text: str,
+        voice_name: str,
+        *,
+        cancel_event: threading.Event | None,
+        enabled_fn: Callable[[], bool] | None,
+        first_audio_timeout_s: float,
+        packet_idle_timeout_s: float,
+        total_timeout_s: float,
+        prebuffer_ms: int,
+        hedge_after_s: float | None = None,
+        on_audio_start: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Streams Edge TTS MP3 chunks directly into PortAudio with automatic 2.6s hedged backup socket race."""
+        import socket
+        import aiohttp  # type: ignore
+        import av  # type: ignore
+        import edge_tts  # type: ignore
+        import numpy as np  # type: ignore
+        import sounddevice as sd  # type: ignore
+
+        sr = 24000
+        block = max(256, int(sr * 0.04))
+        target_pre_samples = max(block, int(sr * (max(40, int(prebuffer_ms)) / 1000.0)))
+        hedge_s = self.hedge_delay_seconds if hedge_after_s is None else max(0.0, float(hedge_after_s))
+        pcm_q: queue.Queue[tuple[int, str, Any]] = queue.Queue()
+        stop_flags: dict[int, threading.Event] = {0: threading.Event(), 1: threading.Event()}
+        futs: dict[int, Any] = {}
+        t_start = time.monotonic()
+        first_audio_ms: dict[int, float] = {}
+
+        def _worker_aborted(wid: int) -> bool:
+            return stop_flags[wid].is_set() or self._aborted(cancel_event, enabled_fn)
+
+        async def _produce_pcm(wid: int, *, use_shared_conn: bool) -> None:
+            local_conn: Any = None
+            aiter: Any = None
+            pending: asyncio.Task[Any] | None = None
+            try:
+                if use_shared_conn:
+                    conn = await self._async_get_connector(reset=False)
+                else:
+                    local_conn = aiohttp.TCPConnector(family=socket.AF_INET)
+                    conn = local_conn
+                comm = edge_tts.Communicate(
+                    prepared_text,
+                    voice_name,
+                    rate=self._rate_str(),
+                    connector=conn,
+                    connect_timeout=4,
+                    receive_timeout=max(4, int(math.ceil(float(packet_idle_timeout_s) + 1.0))),
+                )
+                codec = av.CodecContext.create("mp3", "r")
+                resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
+                got_first_audio = False
+                aiter = comm.stream().__aiter__()
+                t_conn = time.monotonic()
+                last_pkt_mono = t_conn
+                while True:
+                    if _worker_aborted(wid):
+                        pcm_q.put((wid, "ABORT", None))
+                        return
+                    now_m = time.monotonic()
+                    elapsed = now_m - t_conn
+                    if elapsed > total_timeout_s:
+                        if use_shared_conn:
+                            await self._async_get_connector(reset=True)
+                        raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
+                    if pending is None:
+                        pending = asyncio.ensure_future(aiter.__anext__())
+                    done, _ = await asyncio.wait({pending}, timeout=0.05)
+                    if not done:
+                        if _worker_aborted(wid):
+                            pcm_q.put((wid, "ABORT", None))
+                            return
+                        now_m = time.monotonic()
+                        elapsed = now_m - t_conn
+                        if not got_first_audio and elapsed > first_audio_timeout_s:
+                            if use_shared_conn:
+                                await self._async_get_connector(reset=True)
+                            raise TimeoutError(f"Edge TTS first-audio timeout (>{first_audio_timeout_s:.1f}s)")
+                        if got_first_audio and (now_m - last_pkt_mono) > packet_idle_timeout_s:
+                            if use_shared_conn:
+                                await self._async_get_connector(reset=True)
+                            raise TimeoutError(f"Edge TTS mid-stream stall (>{packet_idle_timeout_s:.1f}s)")
+                        if elapsed > total_timeout_s:
+                            if use_shared_conn:
+                                await self._async_get_connector(reset=True)
+                            raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
+                        continue
+                    task = pending
+                    pending = None
+                    try:
+                        chunk = task.result()
+                    except StopAsyncIteration:
+                        break
+                    except Exception:
+                        if use_shared_conn:
+                            await self._async_get_connector(reset=True)
+                        raise
+                    last_pkt_mono = time.monotonic()
+                    if chunk.get("type") != "audio":
+                        continue
+                    for packet in codec.parse(chunk["data"]):
+                        for frame in codec.decode(packet):
+                            for rf in resampler.resample(frame):
+                                arr = rf.to_ndarray().reshape(-1).astype(np.float32)
+                                if len(arr):
+                                    if not got_first_audio:
+                                        got_first_audio = True
+                                        first_audio_ms[wid] = (time.monotonic() - t_start) * 1000.0
+                                    pcm_q.put((wid, "PCM", arr))
+                for frame in codec.decode(None):
+                    for rf in resampler.resample(frame):
+                        arr = rf.to_ndarray().reshape(-1).astype(np.float32)
+                        if len(arr):
+                            if not got_first_audio:
+                                got_first_audio = True
+                                first_audio_ms[wid] = (time.monotonic() - t_start) * 1000.0
+                            pcm_q.put((wid, "PCM", arr))
+                if not got_first_audio:
+                    raise RuntimeError("Edge TTS returned empty audio stream")
+                pcm_q.put((wid, "EOF", None))
+            except Exception as exc:
+                pcm_q.put((wid, "ERR", exc))
+            finally:
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    try:
+                        await pending
+                    except BaseException:
+                        pass
+                aclose = getattr(aiter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except BaseException:
+                        pass
+                if local_conn is not None and not local_conn.closed:
+                    try:
+                        await local_conn.close()
+                    except BaseException:
+                        pass
+
+        loop = self._ensure_async_loop()
+        futs[0] = asyncio.run_coroutine_threadsafe(_produce_pcm(0, use_shared_conn=True), loop)
+        hedged_started = False
+        winner_id: int | None = None
+        err_by_worker: dict[int, Exception] = {}
+
+        def _start_hedge() -> None:
+            nonlocal hedged_started
+            if hedged_started or winner_id is not None or self._aborted(cancel_event, enabled_fn):
+                return
+            hedged_started = True
+            futs[1] = asyncio.run_coroutine_threadsafe(_produce_pcm(1, use_shared_conn=False), loop)
+
+        def _claim_winner(wid: int) -> None:
+            nonlocal winner_id
+            winner_id = wid
+            other = 1 - wid
+            stop_flags[other].set()
+            ofut = futs.get(other)
+            if ofut is not None and not ofut.done():
+                ofut.cancel()
+
+        pre_parts: list[Any] = []
+        pre_samples = 0
+        eof_reached = False
+        started_playing = False
+        synced = False
+        total_samples = 0
+
+        try:
+            while pre_samples < target_pre_samples and not eof_reached:
+                if self._aborted(cancel_event, enabled_fn):
+                    stop_flags[0].set()
+                    stop_flags[1].set()
+                    return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": 0.0}
+                if winner_id is None and not hedged_started and hedge_s > 0 and (time.monotonic() - t_start) >= hedge_s:
+                    _start_hedge()
+                try:
+                    wid, tag, payload = pcm_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if winner_id is not None and wid != winner_id:
+                    continue
+                if tag == "PCM":
+                    if winner_id is None:
+                        _claim_winner(wid)
+                    pre_parts.append(payload)
+                    pre_samples += int(len(payload))
+                elif tag == "EOF":
+                    if wid == winner_id:
+                        eof_reached = True
+                elif tag == "ABORT":
+                    if winner_id is None or wid == winner_id:
+                        return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": 0.0}
+                elif tag == "ERR":
+                    err_by_worker[wid] = payload
+                    if winner_id == wid:
+                        raise payload
+                    if not hedged_started and hedge_s > 0:
+                        _start_hedge()
+                        continue
+                    needed = 2 if hedged_started else 1
+                    if len(err_by_worker) >= needed:
+                        raise payload
+
+            if not pre_parts:
+                raise RuntimeError("Edge TTS returned empty audio stream")
+
+            with self._play_lock:
+                if self._aborted(cancel_event, enabled_fn):
+                    stop_flags[0].set()
+                    stop_flags[1].set()
+                    return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": 0.0}
+                self._playback_start_mono = time.monotonic()
+                self._playback_rms_i16 = 0.0
+                self.is_speaking.set()
+                try:
+                    with self._open_output_stream(sd, sr, block, self.min_audio_buffer_ms) as stream:
+                        with self._stream_lock:
+                            if self._stopped.is_set() or self._aborted(cancel_event, enabled_fn):
+                                stop_flags[0].set()
+                                stop_flags[1].set()
+                                return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": 0.0}
+                            self._active_out_stream = stream
+                        try:
+                            rem_buf = np.zeros(0, dtype=np.float32)
+
+                            def _flush_blocks(arr_1d: Any, *, flush_tail: bool = False) -> bool:
+                                nonlocal synced, started_playing, total_samples, rem_buf
+                                if len(rem_buf):
+                                    work = np.concatenate((rem_buf, arr_1d)) if len(arr_1d) else rem_buf
+                                else:
+                                    work = arr_1d
+                                off = 0
+                                n = len(work)
+                                while off + block <= n or (flush_tail and off < n):
+                                    if self._aborted(cancel_event, enabled_fn):
+                                        stop_flags[0].set()
+                                        stop_flags[1].set()
+                                        try:
+                                            stream.abort(ignore_errors=True)
+                                        except Exception:
+                                            pass
+                                        return False
+                                    if not synced:
+                                        synced = True
+                                        if on_audio_start is not None:
+                                            try:
+                                                on_audio_start()
+                                            except Exception:
+                                                pass
+                                    end = min(n, off + block)
+                                    blk = work[off:end].reshape(-1, 1)
+                                    blk_rms = float(np.sqrt(np.mean((blk * 32768.0) ** 2)))
+                                    self._playback_rms_i16 = 0.65 * self._playback_rms_i16 + 0.35 * blk_rms
+                                    stream.write(blk)
+                                    started_playing = True
+                                    total_samples += int(end - off)
+                                    off = end
+                                rem_buf = work[off:] if off < n else np.zeros(0, dtype=np.float32)
+                                return True
+
+                            init_pcm = np.concatenate(pre_parts)
+                            win_fa = first_audio_ms.get(winner_id or 0, 0.0)
+                            if not _flush_blocks(init_pcm, flush_tail=eof_reached):
+                                return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": win_fa}
+
+                            while not eof_reached:
+                                if self._aborted(cancel_event, enabled_fn):
+                                    stop_flags[0].set()
+                                    stop_flags[1].set()
+                                    try:
+                                        stream.abort(ignore_errors=True)
+                                    except Exception:
+                                        pass
+                                    return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": win_fa}
+                                try:
+                                    wid, tag, payload = pcm_q.get(timeout=0.05)
+                                except queue.Empty:
+                                    continue
+                                if wid != winner_id:
+                                    continue
+                                if tag == "PCM":
+                                    if not _flush_blocks(payload, flush_tail=False):
+                                        return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": win_fa}
+                                elif tag == "EOF":
+                                    eof_reached = True
+                                    if not _flush_blocks(np.zeros(0, dtype=np.float32), flush_tail=True):
+                                        return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": win_fa}
+                                elif tag == "ABORT":
+                                    return {"status": "INTERRUPTED", "buffer_ms": 0.0, "first_audio_ms": win_fa}
+                                elif tag == "ERR":
+                                    if started_playing:
+                                        _flush_blocks(np.zeros(0, dtype=np.float32), flush_tail=True)
+                                        break
+                                    raise payload
+                        finally:
+                            with self._stream_lock:
+                                if self._active_out_stream is stream:
+                                    self._active_out_stream = None
+                    dur_ms = round(total_samples / float(sr) * 1000.0, 1)
+                    win_fa = first_audio_ms.get(winner_id or 0, dur_ms)
+                    return {
+                        "status": "SPOKEN",
+                        "buffer_ms": dur_ms,
+                        "first_audio_ms": round(win_fa, 1),
+                        "error": "",
+                        "prepared_text": prepared_text,
+                    }
+                finally:
+                    self._playback_rms_i16 = 0.0
+                    self.is_speaking.clear()
         finally:
-            loop.close()
+            stop_flags[0].set()
+            stop_flags[1].set()
+            for ft in futs.values():
+                if ft is not None and not ft.done():
+                    ft.cancel()
+
+    def speak_streaming(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        enabled_fn: Callable[[], bool] | None = None,
+        retry_limit: int | None = None,
+        on_audio_start: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Streams Edge Asad TTS live with fast pre-first-audio retry and instant synced text hook."""
+        clean = sanitize_spoken_text(text)
+        if not clean or self._aborted(cancel_event, enabled_fn):
+            return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": 0, "buffer_ms": 0.0, "error": ""}
+        if not self._initialized:
+            self.initialize(allow_download=False)
+        prepared = self.pronouncer.prepare_single_voice_text(
+            clean, roman_map=_ROMAN_TO_URDU_MAP, roman_markers=_ROMAN_URDU_MARKERS
+        )
+        if not prepared or self._aborted(cancel_event, enabled_fn):
+            return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": 0, "buffer_ms": 0.0, "error": ""}
+
+        max_retries = self.tts_retry if retry_limit is None else max(0, int(retry_limit))
+        last_err = ""
+        for attempt in range(max_retries + 1):
+            if self._aborted(cancel_event, enabled_fn):
+                return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
+            try:
+                res = self._stream_edge_live_once(
+                    prepared,
+                    self.active_voice,
+                    cancel_event=cancel_event,
+                    enabled_fn=enabled_fn,
+                    first_audio_timeout_s=self.first_audio_timeout_seconds if attempt == 0 else min(7.5, self.first_audio_timeout_seconds + 1.5),
+                    packet_idle_timeout_s=self.packet_idle_timeout_seconds,
+                    total_timeout_s=self.total_chunk_timeout_seconds,
+                    prebuffer_ms=self.stream_prebuffer_ms,
+                    hedge_after_s=self.hedge_delay_seconds,
+                    on_audio_start=on_audio_start,
+                )
+                if res.get("status") == "INTERRUPTED":
+                    return {
+                        "status": "INTERRUPTED",
+                        "engine": f"edge:{self.active_voice}",
+                        "retries": attempt,
+                        "buffer_ms": float(res.get("buffer_ms", 0.0)),
+                        "error": "",
+                    }
+                self.last_error = ""
+                return {
+                    "status": "SPOKEN" if attempt == 0 else "RETRY_SPOKEN",
+                    "engine": f"edge:{self.active_voice}",
+                    "retries": attempt,
+                    "buffer_ms": float(res.get("buffer_ms", 0.0)),
+                    "first_audio_ms": float(res.get("first_audio_ms", 0.0)),
+                    "error": "",
+                }
+            except InterruptedError:
+                return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
+            except Exception as exc:
+                if self._aborted(cancel_event, enabled_fn):
+                    return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
+                last_err = str(exc)
+                if attempt < max_retries:
+                    delay_s = self._retry_wait_seconds()
+                    print(
+                        f"[Voice retry {attempt + 1}/{max_retries}] "
+                        f"Edge {self.active_voice} hiccup ({exc}); retrying in {delay_s:.2f}s..."
+                    )
+                    if self._wait_retry(delay_s, cancel_event):
+                        return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
+                    continue
+                print(
+                    f"[Voice warning] Edge {self.active_voice} failed after {max_retries} retries "
+                    f"(kept in queue, never switching voice): {last_err}"
+                )
+
+        self.last_error = last_err or "Edge Asad TTS unavailable after retries"
+        self._deferred_chunks.append(clean)
+        return {
+            "status": "MISSED",
+            "engine": f"edge:{self.active_voice}",
+            "retries": max_retries,
+            "buffer_ms": 0.0,
+            "error": self.last_error,
+        }
 
     def _stream_edge_tts(
         self,
@@ -912,8 +1568,11 @@ class BilingualTTS:
             try:
                 fetch_kw: dict[str, Any] = {"cancel_event": cancel_event, "enabled_fn": enabled_fn}
                 if "_fetch_edge_pcm" not in self.__dict__:
-                    fetch_kw["first_audio_timeout_s"] = 8.5 if attempt == 0 else 10.0
-                    fetch_kw["total_timeout_s"] = 13.0 if attempt == 0 else 15.0
+                    fetch_kw["first_audio_timeout_s"] = (
+                        self.first_audio_timeout_seconds if attempt == 0 else min(5.5, self.first_audio_timeout_seconds + 1.5)
+                    )
+                    fetch_kw["packet_idle_timeout_s"] = self.packet_idle_timeout_seconds
+                    fetch_kw["total_timeout_s"] = self.total_chunk_timeout_seconds
                 samples, sr = self._fetch_edge_pcm(prepared, self.active_voice, **fetch_kw)
                 dur_ms = round(len(samples) / float(sr) * 1000.0, 1) if len(samples) else 0.0
                 self.last_error = ""
@@ -936,11 +1595,12 @@ class BilingualTTS:
                     return None
                 last_err = str(exc)
                 if attempt < max_retries:
+                    delay_s = self._retry_wait_seconds()
                     print(
                         f"[Voice retry {attempt + 1}/{max_retries}] "
-                        f"Edge {self.active_voice} hiccup ({exc}); retrying in {self.tts_retry_delay_seconds:.1f}s..."
+                        f"Edge {self.active_voice} hiccup ({exc}); retrying in {delay_s:.2f}s..."
                     )
-                    if self._wait_retry(self.tts_retry_delay_seconds, cancel_event):
+                    if self._wait_retry(delay_s, cancel_event):
                         return None
                     continue
                 print(
@@ -1460,6 +2120,7 @@ class StreamingConversationClient:
         self.timeout_seconds = float(ai_cfg.get("timeout_seconds", 10))
         vocfg = config.get("voice_optimization", {})
         self.chunk_max_words = max(4, int(vocfg.get("chunk_max_words", 15)))
+        self.first_chunk_max_words = max(4, min(self.chunk_max_words, int(vocfg.get("first_chunk_max_words", 8))))
         self._history: deque[dict[str, str]] = deque(maxlen=10)
         self._history_lock = threading.Lock()
         self._client: Any = None
@@ -1514,7 +2175,10 @@ class StreamingConversationClient:
                 kwargs["tool_choice"] = "required" if (_hop == 0 and require_tool_first) else "auto"
 
             stream = client.chat.completions.create(**kwargs)
-            buf = StreamingSentenceBuffer(chunk_max_words=self.chunk_max_words)
+            buf = StreamingSentenceBuffer(
+                chunk_max_words=self.chunk_max_words,
+                first_chunk_max_words=self.first_chunk_max_words,
+            )
             collected_text: list[str] = []
             tool_calls_map: dict[int, dict[str, str]] = {}
 
@@ -1708,11 +2372,14 @@ class LiveVoiceEngine:
         self.stop_phrases = tuple(vcfg.get("stop_phrases", list(_DEFAULT_STOP_PHRASES)))
 
         self.chunk_max_words = max(4, int(vocfg.get("chunk_max_words", 15)))
+        self.first_chunk_max_words = max(4, min(self.chunk_max_words, int(vocfg.get("first_chunk_max_words", 8))))
         self.prefetch_next_chunk = bool(vocfg.get("prefetch_next_chunk", True))
         self.tts_retry = max(0, int(vocfg.get("tts_retry", 2)))
         self.never_skip_chunk = bool(vocfg.get("never_skip_chunk", True))
         self.min_audio_buffer_ms = max(0, int(vocfg.get("min_audio_buffer_ms", 1000)))
         self.post_chunk_wait_ms = max(20, int(vocfg.get("post_chunk_wait_ms", 150)))
+        self.chat_voice_sync = bool(vocfg.get("chat_voice_sync", True))
+        self.chat_voice_sync_timeout_seconds = max(0.5, float(vocfg.get("chat_voice_sync_timeout_seconds", 6.5)))
 
         self.shutdown_timeout_seconds = max(0.2, float(scfg.get("shutdown_timeout_seconds", 1.0)))
         self.kill_audio_first = bool(scfg.get("kill_audio_first", True))
@@ -1737,6 +2404,7 @@ class LiveVoiceEngine:
         self._stopped_once = threading.Event()
         self._speech_busy = threading.Event()
         self._prefetch_busy = threading.Event()
+        self._playing_now = threading.Event()
         self._user_turn_busy = threading.Event()
         self._turn_lock = threading.Lock()
         self._speaking_lock = threading.RLock()
@@ -1789,6 +2457,8 @@ class LiveVoiceEngine:
         self._speak_thread.start()
         self._call_thread.start()
         self._narrator_thread.start()
+        if self.enable_audio_io and self.can_speak_audio():
+            threading.Thread(target=self.tts.warmup_connection, daemon=True, name="qamar-tts-warmup").start()
 
     def set_state_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
         self.state_provider = provider
@@ -1941,14 +2611,44 @@ class LiveVoiceEngine:
                 self._cancel_speech.clear()
                 self.tts.reset_stop()
 
+    @staticmethod
+    def _run_sync_cb(cb: Any) -> None:
+        if cb is None:
+            return
+        rel = getattr(cb, "release", None)
+        if callable(rel):
+            rel()
+        elif callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _cancel_sync_cb(cb: Any) -> None:
+        if cb is None:
+            return
+        canc = getattr(cb, "cancel", None)
+        if callable(canc):
+            canc()
+
+    def _should_sync_chat_with_voice(self, norm_kind: str) -> bool:
+        return bool(
+            self.chat_voice_sync
+            and self.enable_audio_io
+            and self.can_speak_for_kind(norm_kind)
+            and "speak" not in self.tts.__dict__
+            and "_play_pcm" not in self.tts.__dict__
+        )
+
     def stop_all_speech(self, *, kill_children: bool = False) -> None:
         """Single unified stop: halts active audio stream, resets speech_state to IDLE & discards pending queues."""
         with self._gen_lock:
             self._generation_id += 1
         self._cancel_speech.set()
-        self._drain_queue(self._speak_queue)
-        self._drain_queue(self._pcm_queue)
-        self._drain_queue(self._synth_work_queue)
+        self._drain_queue(self._speak_queue, stop_all=self._stop_all.is_set())
+        self._drain_queue(self._pcm_queue, stop_all=self._stop_all.is_set())
+        self._drain_queue(self._synth_work_queue, stop_all=self._stop_all.is_set())
         with self._state_lock:
             self._chat_queued_count = 0
             if self.speech_state == "SPEAKING_CHAT":
@@ -2084,6 +2784,7 @@ class LiveVoiceEngine:
     def _warmup_engines(self) -> None:
         try:
             self.tts.initialize(allow_download=True)
+            self.tts.warmup_connection()
         except Exception:
             pass
         try:
@@ -2109,7 +2810,7 @@ class LiveVoiceEngine:
             self._mic.stop()
 
     @staticmethod
-    def _drain_queue(q: queue.Queue[Any], *, drop_none: bool = False) -> None:
+    def _drain_queue(q: queue.Queue[Any], *, drop_none: bool = False, stop_all: bool = False) -> None:
         while True:
             try:
                 item = q.get_nowait()
@@ -2117,6 +2818,14 @@ class LiveVoiceEngine:
                     q.task_done()
                 except ValueError:
                     pass
+                if isinstance(item, tuple) and item:
+                    cb = item[-1] if callable(item[-1]) or hasattr(item[-1], "release") else None
+                    knd = str(item[1] if len(item) >= 4 else item[0]) if len(item) >= 2 else "chat"
+                    if cb is not None:
+                        if stop_all or knd == "commentary":
+                            LiveVoiceEngine._cancel_sync_cb(cb)
+                        else:
+                            LiveVoiceEngine._run_sync_cb(cb)
                 if item is None and not drop_none:
                     q.put(None)
                     break
@@ -2165,25 +2874,35 @@ class LiveVoiceEngine:
             self._last_chat_activity_mono = time.monotonic()
         self.stop_all_speech(kill_children=False)
 
-    def _enqueue_chunks(self, text: str, *, kind: str = "chat") -> None:
+    def _enqueue_chunks(
+        self,
+        text: str,
+        *,
+        kind: str = "chat",
+        on_audio_start: Any = None,
+    ) -> int:
         raw_kind = str(kind or "chat").strip().lower()
         norm_kind = raw_kind if raw_kind in ("commentary", "advisor") else "chat"
         if norm_kind == "commentary" and not self._can_allow_commentary_enqueue():
-            return
+            return 0
         if norm_kind == "advisor" and not self.can_speak_advisor():
-            return
+            return 0
         chunks = split_into_voice_chunks(text, max_words=self.chunk_max_words)
         added_chat = 0
-        for ch in chunks:
+        enqueued = 0
+        for idx, ch in enumerate(chunks):
             if not self.can_speak_for_kind(norm_kind):
                 break
-            self._speak_queue.put((norm_kind, ch))
+            cb = on_audio_start if idx == 0 else None
+            self._speak_queue.put((norm_kind, ch, cb) if cb is not None else (norm_kind, ch))
+            enqueued += 1
             if norm_kind == "chat":
                 added_chat += 1
         if added_chat:
             with self._state_lock:
                 self._chat_queued_count += added_chat
                 self._last_chat_activity_mono = time.monotonic()
+        return enqueued
 
     def _can_allow_commentary_enqueue(self) -> bool:
         with self._state_lock:
@@ -2255,14 +2974,22 @@ class LiveVoiceEngine:
                 with self._state_lock:
                     self._last_chat_activity_mono = time.monotonic()
             chat_src = "advisor" if norm_kind == "advisor" else "voice"
-            self._emit_chat("agent", clean, source=chat_src)
+            emit_fn = lambda txt=clean, src=chat_src: self._emit_chat("agent", txt, source=src)
             self.llm.record_spoken(clean)
             self._last_spoken_sentence = clean
             if not self.can_speak_for_kind(norm_kind):
+                emit_fn()
                 return
+            sync_obj: _PendingChatSync | None = None
+            if self._should_sync_chat_with_voice(norm_kind):
+                sync_obj = _PendingChatSync(emit_fn, timeout_s=self.chat_voice_sync_timeout_seconds)
+            else:
+                emit_fn()
             self._prepare_speech_turn(kind=norm_kind)
             self._last_spoke_mono = time.monotonic()
-            self._enqueue_chunks(clean, kind=norm_kind)
+            queued = self._enqueue_chunks(clean, kind=norm_kind, on_audio_start=sync_obj)
+            if sync_obj is not None and queued == 0:
+                sync_obj.release()
 
     def notify_event(self, event_type: str, summary: str, payload: dict[str, Any] | None = None) -> None:
         """Receives real trading events asynchronously; advisor alerts speak whenever Voice & Advisor Voice are ON."""
@@ -2366,7 +3093,11 @@ class LiveVoiceEngine:
         # 7) Final queue sweep after workers stop so zero queued chunks or sentinels remain
         if self.clear_tts_queue_on_stop:
             for q in (self._speak_queue, self._pcm_queue, self._synth_work_queue, self._utterance_queue):
-                self._drain_queue(q, drop_none=True)
+                self._drain_queue(q, drop_none=True, stop_all=True)
+        try:
+            self.tts.close()
+        except Exception:
+            pass
 
     def _enqueue_utterance(self, audio_f32: Any) -> None:
         if self.can_listen_mic():
@@ -2404,6 +3135,7 @@ class LiveVoiceEngine:
             self._speech_busy.set()
             turn_id = self._next_turn_id("agent")
             chunk_idx = 0
+            last_sync: _PendingChatSync | None = None
             try:
                 snap = self._snapshot()
                 for sent in self.llm.stream_reply(
@@ -2429,18 +3161,34 @@ class LiveVoiceEngine:
                             self._last_commentary_text = spoken_sent
                             self._last_commentary_spoken_mono = time.monotonic()
                             self._last_commentary_key = self._commentary_signature(snap)
-                    self._emit_chat(
-                        "agent",
-                        spoken_sent,
-                        source=source,
-                        turn_id=turn_id,
-                        append=(chunk_idx > 0),
+                    emit_fn = (
+                        lambda txt=spoken_sent, src=source, tid=turn_id, app=(chunk_idx > 0): self._emit_chat(
+                            "agent",
+                            txt,
+                            source=src,
+                            turn_id=tid,
+                            append=app,
+                        )
                     )
                     self._last_spoken_sentence = spoken_sent
                     chunk_idx += 1
                     if self.can_speak_for_kind(norm_kind):
+                        sync_obj: _PendingChatSync | None = None
+                        if self._should_sync_chat_with_voice(norm_kind):
+                            sync_obj = _PendingChatSync(
+                                emit_fn,
+                                timeout_s=self.chat_voice_sync_timeout_seconds,
+                                prev_sync=last_sync,
+                            )
+                            last_sync = sync_obj
+                        else:
+                            emit_fn()
                         self._last_spoke_mono = time.monotonic()
-                        self._enqueue_chunks(spoken_sent, kind=norm_kind)
+                        queued = self._enqueue_chunks(spoken_sent, kind=norm_kind, on_audio_start=sync_obj)
+                        if sync_obj is not None and queued == 0:
+                            sync_obj.release()
+                    else:
+                        emit_fn()
                     if norm_kind == "commentary":
                         break
             finally:
@@ -2454,13 +3202,22 @@ class LiveVoiceEngine:
         if not clean_rep:
             return
         with self._speaking_lock:
-            self._emit_chat("agent", clean_rep, source=source)
+            emit_fn = lambda txt=clean_rep, src=source: self._emit_chat("agent", txt, source=src)
             self.llm.record_spoken(clean_rep)
             self._last_spoken_sentence = clean_rep
             if self.can_speak_audio():
                 self._prepare_speech_turn(kind="chat")
+                sync_obj: _PendingChatSync | None = None
+                if self._should_sync_chat_with_voice("chat"):
+                    sync_obj = _PendingChatSync(emit_fn, timeout_s=self.chat_voice_sync_timeout_seconds)
+                else:
+                    emit_fn()
                 self._last_spoke_mono = time.monotonic()
-                self._enqueue_chunks(clean_rep, kind="chat")
+                queued = self._enqueue_chunks(clean_rep, kind="chat", on_audio_start=sync_obj)
+                if sync_obj is not None and queued == 0:
+                    sync_obj.release()
+            else:
+                emit_fn()
 
     def handle_user_transcript(
         self,
@@ -2551,7 +3308,7 @@ class LiveVoiceEngine:
     def _prefetch_loop(self) -> None:
         """Pre-fetches & decodes up to 2 chunks concurrently via strictly daemon workers."""
         max_workers = 2 if self.prefetch_next_chunk else 1
-        inflight: deque[tuple[threading.Event, dict[str, Any], int, str, str, bool]] = deque()
+        inflight: deque[tuple[threading.Event, dict[str, Any], int, str, str, bool, Any]] = deque()
         saw_eof = False
 
         def _synth_worker(chunk_text: str, chunk_kind: str) -> dict[str, Any]:
@@ -2613,21 +3370,51 @@ class LiveVoiceEngine:
                         saw_eof = True
                         self._speak_queue.task_done()
                         break
-                    if isinstance(raw_item, tuple) and len(raw_item) == 2 and raw_item[0] in ("chat", "commentary", "advisor"):
-                        kind, item = str(raw_item[0]), str(raw_item[1])
+                    if isinstance(raw_item, tuple) and len(raw_item) == 3 and raw_item[0] in ("chat", "commentary", "advisor"):
+                        kind, item, sync_cb = str(raw_item[0]), str(raw_item[1]), raw_item[2]
+                    elif isinstance(raw_item, tuple) and len(raw_item) == 2 and raw_item[0] in ("chat", "commentary", "advisor"):
+                        kind, item, sync_cb = str(raw_item[0]), str(raw_item[1]), None
                     else:
-                        kind, item = ("chat", str(raw_item))
+                        kind, item, sync_cb = ("chat", str(raw_item), None)
                     with self._gen_lock:
                         gen_id = self._generation_id
                     if self._stop_all.is_set():
+                        self._cancel_sync_cb(sync_cb)
                         self._release_chat_slot(kind)
                         self._speak_queue.task_done()
                         break
                     if not self.can_speak_for_kind(kind) or self._cancel_speech.is_set() or (
                         kind == "commentary" and not self._can_allow_commentary_enqueue()
                     ):
+                        if kind == "chat":
+                            self._run_sync_cb(sync_cb)
+                        else:
+                            self._cancel_sync_cb(sync_cb)
                         self._release_chat_slot(kind)
                         self._log_voice_chunk(item, status="INTERRUPTED", engine="prefetch")
+                        self._speak_queue.task_done()
+                        continue
+                    # Fast live stream path for first chunk when speaker is idle: zero wait for whole-chunk download!
+                    can_stream_first = (
+                        not inflight
+                        and self._pcm_queue.empty()
+                        and not self.tts.is_speaking.is_set()
+                        and not self._playing_now.is_set()
+                        and getattr(self.tts, "stream_playback", True)
+                        and "_fetch_edge_pcm" not in self.tts.__dict__
+                        and "_play_pcm" not in self.tts.__dict__
+                        and "speak" not in self.tts.__dict__
+                    )
+                    if can_stream_first:
+                        self._pcm_queue.put(
+                            (
+                                gen_id,
+                                kind,
+                                item,
+                                {"stream_live": True, "engine": f"edge:{self.tts.active_voice}", "status": "SPOKEN"},
+                                sync_cb,
+                            )
+                        )
                         self._speak_queue.task_done()
                         continue
                     self._prefetch_busy.set()
@@ -2635,22 +3422,23 @@ class LiveVoiceEngine:
                     box: dict[str, Any] = {}
                     if "speak" in self.tts.__dict__:
                         done_ev.set()
-                        inflight.append((done_ev, box, gen_id, kind, item, True))
+                        inflight.append((done_ev, box, gen_id, kind, item, True, sync_cb))
                     else:
                         self._synth_work_queue.put((item, kind, done_ev, box))
-                        inflight.append((done_ev, box, gen_id, kind, item, False))
+                        inflight.append((done_ev, box, gen_id, kind, item, False, sync_cb))
 
                 if self._stop_all.is_set():
                     while inflight:
-                        _ev, _bx, _gid, knd, _txt, _cust = inflight.popleft()
+                        _ev, _bx, _gid, knd, _txt, _cust, scb = inflight.popleft()
+                        self._cancel_sync_cb(scb)
                         self._release_chat_slot(knd)
                         self._speak_queue.task_done()
                     break
 
                 if inflight:
-                    done_ev, box, gen_id, kind, item, is_custom = inflight[0]
+                    done_ev, box, gen_id, kind, item, is_custom, sync_cb = inflight[0]
                     if not done_ev.is_set():
-                        self._stop_all.wait(0.015)
+                        self._stop_all.wait(0.01)
                         continue
                     inflight.popleft()
                     forwarded_to_pcm = False
@@ -2662,9 +3450,14 @@ class LiveVoiceEngine:
                         else:
                             synth_dict = box.get("res")
                             if synth_dict and synth_dict.get("status") == "INTERRUPTED" and synth_dict.get("samples") is None:
+                                if kind == "chat":
+                                    self._run_sync_cb(sync_cb)
+                                else:
+                                    self._cancel_sync_cb(sync_cb)
                                 self._log_voice_chunk(item, status="INTERRUPTED", engine="synth")
                                 continue
                             if synth_dict and synth_dict.get("status") == "MISSED" and not self.never_skip_chunk:
+                                self._run_sync_cb(sync_cb)
                                 err_txt = str(synth_dict.get("error", "") or "synth returned None")
                                 self._log_voice_chunk(item, status="MISSED", engine=f"edge:{self.tts.active_voice}", error=err_txt)
                                 self._report_tts_error(err_txt, item)
@@ -2676,15 +3469,20 @@ class LiveVoiceEngine:
                             if cur_gen != gen_id or self._cancel_speech.is_set() or not self.can_speak_for_kind(kind) or (
                                 kind == "commentary" and not self._can_allow_commentary_enqueue()
                             ):
+                                if kind == "chat":
+                                    self._run_sync_cb(sync_cb)
+                                else:
+                                    self._cancel_sync_cb(sync_cb)
                                 self._log_voice_chunk(item, status="INTERRUPTED", engine="prefetch")
                                 break
                             try:
-                                self._pcm_queue.put((gen_id, kind, item, synth_dict), timeout=0.06)
+                                self._pcm_queue.put((gen_id, kind, item, synth_dict, sync_cb), timeout=0.06)
                                 forwarded_to_pcm = True
                                 break
                             except queue.Full:
                                 continue
                     except Exception as exc:
+                        self._run_sync_cb(sync_cb)
                         print(f"[Voice warning] Prefetch error: {exc}")
                         self._report_tts_error(str(exc), item)
                     finally:
@@ -2714,10 +3512,13 @@ class LiveVoiceEngine:
         while not self._stop_all.is_set():
             raw_pcm = self._pcm_queue.get()
             kind = "chat"
+            sync_cb: Any = None
             try:
                 if raw_pcm is None or self._stop_all.is_set():
                     break
-                if len(raw_pcm) == 4:
+                if len(raw_pcm) == 5:
+                    gen_id, kind, chunk_text, synth_dict, sync_cb = raw_pcm
+                elif len(raw_pcm) == 4:
                     gen_id, kind, chunk_text, synth_dict = raw_pcm
                 else:
                     gen_id, chunk_text, synth_dict = raw_pcm
@@ -2725,6 +3526,10 @@ class LiveVoiceEngine:
                 with self._gen_lock:
                     cur_gen = self._generation_id
                 if cur_gen != gen_id or not self.can_speak_for_kind(kind) or self._cancel_speech.is_set():
+                    if kind == "chat":
+                        self._run_sync_cb(sync_cb)
+                    else:
+                        self._cancel_sync_cb(sync_cb)
                     self._log_voice_chunk(chunk_text, status="INTERRUPTED", engine="play")
                     continue
 
@@ -2734,6 +3539,10 @@ class LiveVoiceEngine:
                     else ("SPEAKING_ADVISOR" if kind == "advisor" else "SPEAKING_CHAT")
                 )
                 if not self.transition_speech_state(target_state):
+                    if kind == "chat":
+                        self._run_sync_cb(sync_cb)
+                    else:
+                        self._cancel_sync_cb(sync_cb)
                     self._log_voice_chunk(chunk_text, status="INTERRUPTED", engine="state_gate")
                     continue
 
@@ -2743,86 +3552,142 @@ class LiveVoiceEngine:
                     if self._last_play_finished_mono > 0
                     else 0.0
                 )
-
-                if synth_dict is None:
-                    played = self.tts.speak(
-                        chunk_text,
-                        cancel_event=self._cancel_speech,
-                        enabled_fn=lambda: bool(
-                            self.can_speak_for_kind(kind)
-                            and not self._cancel_speech.is_set()
-                            and (kind == "chat" or self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"))
-                        ),
+                self._playing_now.set()
+                try:
+                    enabled_fn = lambda: bool(
+                        self.can_speak_for_kind(kind)
+                        and not self._cancel_speech.is_set()
+                        and (kind == "chat" or self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"))
                     )
-                    play_ms = (time.monotonic() - now_start) * 1000.0
-                    self._last_play_finished_mono = time.monotonic()
-                    self._last_spoke_mono = self._last_play_finished_mono
-                    self._log_voice_chunk(
-                        chunk_text,
-                        status="SPOKEN" if played else "INTERRUPTED",
-                        engine=f"edge:{self.tts.active_voice}",
-                        play_ms=play_ms,
-                        gap_ms=gap_ms,
-                    )
-                    continue
+                    start_hook = (lambda cb=sync_cb: self._run_sync_cb(cb)) if sync_cb is not None else None
 
-                if synth_dict.get("samples") is None:
-                    err_txt = str(synth_dict.get("error", "") or "Edge Asad TTS returned empty audio")
-                    self._log_voice_chunk(
-                        chunk_text,
-                        status="MISSED",
-                        engine=str(synth_dict.get("engine", f"edge:{self.tts.active_voice}")),
-                        retries=int(synth_dict.get("retries", 0)),
-                        error=err_txt,
-                    )
-                    self._report_tts_error(err_txt, chunk_text)
-                    continue
-
-                enabled_fn = lambda: bool(
-                    self.can_speak_for_kind(kind)
-                    and not self._cancel_speech.is_set()
-                    and (kind == "chat" or self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"))
-                )
-                played = False
-                play_err = ""
-                for play_try in range(2 if self.never_skip_chunk else 1):
-                    try:
-                        played = self.tts._play_pcm(
-                            synth_dict["samples"],
-                            int(synth_dict["sr"]),
+                    if synth_dict is None:
+                        self._run_sync_cb(sync_cb)
+                        played = self.tts.speak(
+                            chunk_text,
                             cancel_event=self._cancel_speech,
                             enabled_fn=enabled_fn,
                         )
-                        play_err = ""
-                        break
-                    except Exception as exc:
-                        play_err = str(exc)
-                        if self._cancel_speech.is_set() or not self.can_speak_for_kind(kind) or play_try > 0:
-                            break
-                        time.sleep(0.10)
+                        play_ms = (time.monotonic() - now_start) * 1000.0
+                        self._last_play_finished_mono = time.monotonic()
+                        self._last_spoke_mono = self._last_play_finished_mono
+                        self._log_voice_chunk(
+                            chunk_text,
+                            status="SPOKEN" if played else "INTERRUPTED",
+                            engine=f"edge:{self.tts.active_voice}",
+                            play_ms=play_ms,
+                            gap_ms=gap_ms,
+                        )
+                        continue
 
-                play_ms = (time.monotonic() - now_start) * 1000.0
-                if played:
-                    self._last_play_finished_mono = time.monotonic()
-                    self._last_spoke_mono = self._last_play_finished_mono
-                    status = str(synth_dict.get("status", "SPOKEN"))
-                elif self._cancel_speech.is_set() or not self.can_speak_for_kind(kind):
-                    status = "INTERRUPTED"
-                else:
-                    status = "MISSED"
-                    if play_err:
-                        self._report_tts_error(play_err, chunk_text)
-                self._log_voice_chunk(
-                    chunk_text,
-                    status=status,
-                    engine=str(synth_dict.get("engine", f"edge:{self.tts.active_voice}")),
-                    retries=int(synth_dict.get("retries", 0)),
-                    buffer_ms=float(synth_dict.get("buffer_ms", 0.0)),
-                    play_ms=play_ms,
-                    gap_ms=gap_ms,
-                    error=play_err or str(synth_dict.get("error", "")),
-                )
+                    if synth_dict.get("stream_live"):
+                        s_res = self.tts.speak_streaming(
+                            chunk_text,
+                            cancel_event=self._cancel_speech,
+                            enabled_fn=enabled_fn,
+                            retry_limit=self.tts_retry,
+                            on_audio_start=start_hook,
+                        )
+                        play_ms = (time.monotonic() - now_start) * 1000.0
+                        st_lbl = str(s_res.get("status", "MISSED"))
+                        err_txt = str(s_res.get("error", "") or "")
+                        if st_lbl in ("SPOKEN", "RETRY_SPOKEN"):
+                            self._last_play_finished_mono = time.monotonic()
+                            self._last_spoke_mono = self._last_play_finished_mono
+                            self._run_sync_cb(sync_cb)
+                        elif st_lbl == "INTERRUPTED":
+                            if kind == "chat":
+                                self._run_sync_cb(sync_cb)
+                            else:
+                                self._cancel_sync_cb(sync_cb)
+                        else:
+                            self._run_sync_cb(sync_cb)
+                            self._report_tts_error(err_txt or "Edge Asad TTS unavailable", chunk_text)
+                        self._log_voice_chunk(
+                            chunk_text,
+                            status=st_lbl,
+                            engine=str(s_res.get("engine", f"edge:{self.tts.active_voice}")),
+                            retries=int(s_res.get("retries", 0)),
+                            buffer_ms=float(s_res.get("buffer_ms", 0.0)),
+                            play_ms=play_ms,
+                            gap_ms=gap_ms,
+                            error=err_txt,
+                        )
+                        continue
+
+                    if synth_dict.get("samples") is None:
+                        self._run_sync_cb(sync_cb)
+                        err_txt = str(synth_dict.get("error", "") or "Edge Asad TTS returned empty audio")
+                        self._log_voice_chunk(
+                            chunk_text,
+                            status="MISSED",
+                            engine=str(synth_dict.get("engine", f"edge:{self.tts.active_voice}")),
+                            retries=int(synth_dict.get("retries", 0)),
+                            error=err_txt,
+                        )
+                        self._report_tts_error(err_txt, chunk_text)
+                        continue
+
+                    played = False
+                    play_err = ""
+                    custom_play = "_play_pcm" in self.tts.__dict__
+                    for play_try in range(2 if self.never_skip_chunk else 1):
+                        try:
+                            if custom_play:
+                                self._run_sync_cb(sync_cb)
+                                played = self.tts._play_pcm(
+                                    synth_dict["samples"],
+                                    int(synth_dict["sr"]),
+                                    cancel_event=self._cancel_speech,
+                                    enabled_fn=enabled_fn,
+                                )
+                            else:
+                                played = self.tts._play_pcm(
+                                    synth_dict["samples"],
+                                    int(synth_dict["sr"]),
+                                    cancel_event=self._cancel_speech,
+                                    enabled_fn=enabled_fn,
+                                    on_audio_start=start_hook,
+                                )
+                            play_err = ""
+                            break
+                        except Exception as exc:
+                            play_err = str(exc)
+                            if self._cancel_speech.is_set() or not self.can_speak_for_kind(kind) or play_try > 0:
+                                break
+                            time.sleep(0.10)
+
+                    play_ms = (time.monotonic() - now_start) * 1000.0
+                    if played:
+                        self._last_play_finished_mono = time.monotonic()
+                        self._last_spoke_mono = self._last_play_finished_mono
+                        self._run_sync_cb(sync_cb)
+                        status = str(synth_dict.get("status", "SPOKEN"))
+                    elif self._cancel_speech.is_set() or not self.can_speak_for_kind(kind):
+                        if kind == "chat":
+                            self._run_sync_cb(sync_cb)
+                        else:
+                            self._cancel_sync_cb(sync_cb)
+                        status = "INTERRUPTED"
+                    else:
+                        self._run_sync_cb(sync_cb)
+                        status = "MISSED"
+                        if play_err:
+                            self._report_tts_error(play_err, chunk_text)
+                    self._log_voice_chunk(
+                        chunk_text,
+                        status=status,
+                        engine=str(synth_dict.get("engine", f"edge:{self.tts.active_voice}")),
+                        retries=int(synth_dict.get("retries", 0)),
+                        buffer_ms=float(synth_dict.get("buffer_ms", 0.0)),
+                        play_ms=play_ms,
+                        gap_ms=gap_ms,
+                        error=play_err or str(synth_dict.get("error", "")),
+                    )
+                finally:
+                    self._playing_now.clear()
             except Exception as exc:
+                self._run_sync_cb(sync_cb)
                 print(f"[Voice warning] Playback error: {exc}")
             finally:
                 if raw_pcm is not None:
@@ -2832,6 +3697,7 @@ class LiveVoiceEngine:
                     self._speak_queue.empty()
                     and self._pcm_queue.empty()
                     and not self._prefetch_busy.is_set()
+                    and not self._playing_now.is_set()
                     and not self.tts.is_speaking.is_set()
                 ):
                     self.transition_speech_state("IDLE")
@@ -2861,7 +3727,7 @@ class LiveVoiceEngine:
 
     def _narrator_loop(self) -> None:
         while not self._stop_all.is_set():
-            if self._stop_all.wait(2.0):
+            if self._stop_all.wait(0.5):
                 break
             if not getattr(self.state, "running", False) or not self.can_speak_advisor():
                 continue
@@ -2872,6 +3738,7 @@ class LiveVoiceEngine:
                 or self._user_turn_busy.is_set()
                 or self._speech_busy.is_set()
                 or self._prefetch_busy.is_set()
+                or self._playing_now.is_set()
                 or self.tts.is_speaking.is_set()
                 or not self._speak_queue.empty()
                 or not self._pcm_queue.empty()

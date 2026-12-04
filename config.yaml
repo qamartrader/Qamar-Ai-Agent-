@@ -146,11 +146,21 @@ voice_optimization:
   barge_in_threshold_while_playing: "high" # playback ke dauran threshold zyada (normal | high | strict)
   echo_guard_ms: 300                     # playback ke pehle 300ms + speaker energy echo ignore window
   chunk_max_words: 15                    # ek chunk mein zyada se zyada 15 lafz (natural pauses par split)
+  first_chunk_max_words: 8               # pehla hissa chhota (<=8 words) taake Edge audio sub-1s mein shuru ho
   prefetch_next_chunk: true              # agla chunk pehle se PCM buffer mein tayyar rakho
-  tts_retry: 2                           # Asad Edge fail ho to 2 dafa retry (1s gap), dusri voice kabhi nahi
+  tts_retry: 2                           # Asad Edge fail ho to 2 dafa retry, dusri voice kabhi nahi
   tts_retry_delay_seconds: 1.0
+  fast_retry_delay_seconds: 0.25         # Edge hiccup/timeout par tez 250ms reconnect retry
+  first_audio_timeout_seconds: 6.0       # slow ISP par Edge 6s tak allow, hung socket 6s par cut
+  hedge_delay_seconds: 2.6               # agar 2.6s mein pehla audio na aye to backup socket race shuru
+  packet_idle_timeout_seconds: 2.5       # stream beech mein ruk jaye to 2.5s par recovery
+  total_chunk_timeout_seconds: 12.0      # har chunk ki max Edge fetch time limit
+  stream_playback: true                  # pehla chunk poora download hone se pehle live stream play karo
+  stream_prebuffer_ms: 40                # pehla 40ms PCM block milte hi foran speak shuru (zero wait)
+  chat_voice_sync: true                  # chat/advisor text tabhi show jab Asad ki awaz play ho (exact sync)
+  chat_voice_sync_timeout_seconds: 6.5   # hard safety limit taake network offline par text na ruke
   never_skip_chunk: true                 # koi chunk silent skip nahi hoga
-  min_audio_buffer_ms: 1000              # playback se pehle kam se kam 1s buffer (poora chunk tayyar)
+  min_audio_buffer_ms: 1000              # audio buffer ceiling config (live playback uses 40ms low latency)
   post_chunk_wait_ms: 150                # agla chunk tayyar na ho to smooth 150ms wait
 
 tools:

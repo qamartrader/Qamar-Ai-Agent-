@@ -4324,6 +4324,173 @@ def test_2026_12_04_advisor_voice_speaks_with_mic_off_and_surfaces_tts_errors() 
             eng.stop()
 
 
+def test_2026_12_04_fast_chat_voice_sync_locks_text_to_audio_start_and_recovers() -> None:
+    """Fast Sync: Agent/Advisor chat text waits for first speaker PCM block (~0ms skew) & falls back safely on error."""
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["call_enabled"] = False
+    cfg["voice"]["narration_enabled"] = False
+    cfg["voice_optimization"]["chat_voice_sync"] = True
+    cfg["voice_optimization"]["chat_voice_sync_timeout_seconds"] = 2.0
+    state = AgentState(cfg)
+    state.set_running(True)
+
+    events: list[tuple[str, float, str]] = []
+    ev_lock = threading.Lock()
+    audio_done = threading.Event()
+
+    class _SyncStream:
+        def __init__(self) -> None:
+            self._wrote_first = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def write(self, _blk):
+            if not self._wrote_first:
+                self._wrote_first = True
+                with ev_lock:
+                    events.append(("audio", time.perf_counter(), "pcm"))
+                audio_done.set()
+
+        def abort(self, **_kw):
+            pass
+
+        def stop(self, **_kw):
+            pass
+
+        def close(self, **_kw):
+            pass
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.OutputStream = lambda **_kw: _SyncStream()  # type: ignore[attr-defined]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        eng = LiveVoiceEngine(
+            cfg,
+            state,
+            project_root=root,
+            enable_audio_io=True,
+            user_settings_path=root / "us.json",
+            on_chat_message=lambda msg: (
+                ev_lock.acquire(),
+                events.append(("chat", time.perf_counter(), str(msg.get("text", "")))),
+                ev_lock.release(),
+            )
+            if msg.get("role") == "agent" and msg.get("source") != "voice_error"
+            else None,
+        )
+        try:
+            eng.tts._initialized = True
+            eng.tts.warmup_connection = lambda: None  # type: ignore[method-assign]
+
+            # 1) Simulate 180ms Edge download delay during streaming -> text MUST NOT arrive before audio starts!
+            def _mock_stream_once(prepared_txt, _voice, *, on_audio_start=None, **_kw):
+                time.sleep(0.18)
+                with fake_sd.OutputStream() as st:
+                    if on_audio_start is not None:
+                        on_audio_start()
+                    st.write(np.zeros((256, 1), dtype=np.float32))
+                return {"status": "SPOKEN", "buffer_ms": 40.0, "first_audio_ms": 180.0, "error": ""}
+
+            eng.tts._stream_edge_live_once = _mock_stream_once  # type: ignore[method-assign]
+
+            with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                eng.say("Advisor signal ready at 3630.", kind="advisor")
+                # Immediately & at 60ms, chat text MUST still be waiting for audio start (no 1-10s lead gap!)
+                time.sleep(0.06)
+                assert len(eng.get_chat_history()) == 0, "Text leaked to chat before Asad audio started!"
+                assert audio_done.wait(timeout=2.5)
+                time.sleep(0.05)
+
+            chat_evs = [e for e in events if e[0] == "chat"]
+            audio_evs = [e for e in events if e[0] == "audio"]
+            assert len(chat_evs) == 1 and len(audio_evs) == 1
+            skew_s = abs(chat_evs[0][1] - audio_evs[0][1])
+            assert skew_s < 0.06, f"Chat vs audio skew too large: {skew_s:.3f}s"
+
+            # 2) If Edge TTS fails completely, held text still releases cleanly alongside TTS alert
+            eng.tts.tts_retry = 0
+            eng.tts_retry = 0
+
+            def _offline_stream(*_a, **_kw):
+                raise TimeoutError("Edge TTS first-audio timeout (>3.2s)")
+
+            eng.tts._stream_edge_live_once = _offline_stream  # type: ignore[method-assign]
+            eng.say("Fallback message if offline.", kind="advisor")
+            deadline = time.monotonic() + 2.0
+            while not any("Fallback message" in m.get("text", "") for m in eng.get_chat_history()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert any("Fallback message" in m.get("text", "") for m in eng.get_chat_history())
+        finally:
+            eng.stop()
+
+
+def test_2026_12_04_streaming_edge_fast_timeout_and_retry_benchmark() -> None:
+    """Validates tight first-audio timeouts, fast 250ms retry, and early first-clause buffer split."""
+    from live_voice import BilingualTTS, StreamingSentenceBuffer
+
+    cfg = _base_config()
+    vo = cfg["voice_optimization"]
+    assert vo["first_audio_timeout_seconds"] == 6.0
+    assert vo["hedge_delay_seconds"] == 2.6
+    assert vo["fast_retry_delay_seconds"] == 0.25
+    assert vo["stream_playback"] is True
+    assert vo["chat_voice_sync"] is True
+    assert vo["chat_voice_sync_timeout_seconds"] == 6.5
+    assert vo["first_chunk_max_words"] == 8
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tts = BilingualTTS(cfg, project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
+        try:
+            tts._initialized = True
+            assert tts.first_audio_timeout_seconds == 6.0
+            assert tts.hedge_delay_seconds == 2.6
+            assert tts._retry_wait_seconds() == 0.25
+
+            # First attempt times out fast, retry #1 succeeds strictly via ur-PK-AsadNeural and fires on_audio_start
+            tries = {"n": 0}
+            started = {"flag": False}
+
+            def _flaky_stream(prepared, voice_name, *, on_audio_start=None, first_audio_timeout_s=6.0, **_kw):
+                assert voice_name == "ur-PK-AsadNeural"
+                tries["n"] += 1
+                if tries["n"] == 1:
+                    assert first_audio_timeout_s <= 6.5
+                    raise TimeoutError("Edge stalled attempt 0")
+                if on_audio_start is not None:
+                    started["flag"] = True
+                    on_audio_start()
+                return {"status": "SPOKEN", "buffer_ms": 180.0, "first_audio_ms": 120.0, "error": ""}
+
+            tts._stream_edge_live_once = _flaky_stream  # type: ignore[method-assign]
+            hook_hit = {"n": 0}
+            t0 = time.perf_counter()
+            res = tts.speak_streaming(
+                "Gold abhi support par hai.",
+                retry_limit=2,
+                on_audio_start=lambda: hook_hit.__setitem__("n", hook_hit["n"] + 1),
+            )
+            elapsed = time.perf_counter() - t0
+            assert res["status"] == "RETRY_SPOKEN" and res["retries"] == 1
+            assert started["flag"] is True and hook_hit["n"] == 1
+            assert elapsed < 1.0, f"Retry wait too slow: {elapsed:.2f}s"
+
+            # First clause in StreamingSentenceBuffer breaks earlier at comma / <= 8 words without splitting decimals
+            sbuf = StreamingSentenceBuffer(chunk_max_words=15, first_chunk_max_words=8)
+            out1 = sbuf.push("Gold 3639.50 par support le raha hai, ")
+            assert out1 == ["Gold 3639.50 par support le raha hai,"]
+        finally:
+            tts.close()
+
+
 def main() -> int:
     tests = [obj for name, obj in sorted(globals().items()) if name.startswith("test_") and callable(obj)]
     passed = 0
