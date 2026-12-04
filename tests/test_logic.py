@@ -4549,6 +4549,250 @@ def test_2026_12_04_edge_asad_crash_prevention_and_urdu_prep() -> None:
             tts.close()
 
 
+def test_2026_12_04_cross_thread_command_applies_and_never_lies() -> None:
+    """Commands from chat/voice dispatch onto Playwright worker thread, execute direct/confirmed changes, and never lie on failure."""
+    from advisor import TradingAdvisor, is_user_confirmation
+    from live_voice import LiveVoiceEngine
+    from terminal import ExnessTerminal, TerminalError
+
+    # 1) Parser checks: Urdu/English confirmations & direct commands vs read-only questions
+    assert is_user_confirmation("kar do") is True
+    assert is_user_confirmation("کر دو") is True
+    assert is_user_confirmation("nahi mat karo") is False
+    assert TradingAdvisor.parse_direct_trade_command("ایسن کو ٹرین کر دو") == ("trail_sl", None)
+    assert TradingAdvisor.parse_direct_trade_command("SL 3752.50 par kar do") == ("modify_sl", 3752.50)
+    assert TradingAdvisor.parse_direct_trade_command("TP ۳۷۴۱ set karo") == ("modify_tp", 3741.00)
+    assert TradingAdvisor.parse_direct_trade_command("trade close kar do") == ("close", None)
+    assert TradingAdvisor.parse_direct_trade_command("call band karo") is None
+    assert TradingAdvisor.parse_direct_trade_command("SL kya hai?") is None
+
+    # 2) Agent Playwright owner-thread marshaling & fail-closed broker verification
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["trading"]["auto_start"] = False
+        cfg["voice"]["call_enabled"] = False
+        cfg["voice"]["narration_enabled"] = False
+        a = agent.Agent(cache_path=root / "c.jsonl", project_root=root, user_settings_path=root / "us.json")
+        try:
+            # Verify ExnessTerminal refuses unsynchronized cross-thread call when no dispatcher exists
+            term_bare = ExnessTerminal(cfg)
+            term_bare._owner_thread_id = threading.get_ident() + 999999
+            try:
+                term_bare.modify_position_sl(3753.0)
+                raise AssertionError("Expected TerminalError for unmarshaled cross-thread call")
+            except TerminalError:
+                pass
+
+            # Start fake worker loop thread owning terminal calls
+            stop_worker = threading.Event()
+            worker_tids: list[int] = []
+            seen_call_tids: list[int] = []
+
+            class _LiveBrokerMock:
+                is_live_terminal = True
+
+                def __init__(self) -> None:
+                    self.positions = [{"raw": "XAUUSD Sell 0.01", "side": "sell", "open_price": 3754.71, "tp_price": 3739.55, "sl_price": 3759.55, "has_tp": True, "has_sl": True}]
+                    self.ignore_update = True
+                    self.closed = 0
+
+                def get_open_positions(self) -> list[dict]:
+                    seen_call_tids.append(threading.get_ident())
+                    return [dict(p) for p in self.positions]
+
+                def modify_position_sl(self, new_sl: float) -> None:
+                    seen_call_tids.append(threading.get_ident())
+                    if not self.ignore_update:
+                        self.positions[0]["sl_price"] = round(float(new_sl), 2)
+
+                def modify_position_tp(self, new_tp: float) -> None:
+                    seen_call_tids.append(threading.get_ident())
+                    if not self.ignore_update:
+                        self.positions[0]["tp_price"] = round(float(new_tp), 2)
+
+                def close_first_position(self) -> bool:
+                    seen_call_tids.append(threading.get_ident())
+                    self.closed += 1
+                    self.positions.clear()
+                    return True
+
+            broker = _LiveBrokerMock()
+            a.terminal = broker  # type: ignore[assignment]
+            a.engine.terminal = broker
+
+            def _worker_sim() -> None:
+                worker_tids.append(threading.get_ident())
+                a.state.set_running(True)
+                while not stop_worker.is_set():
+                    a._sleep_poll(0.3)
+
+            wt = threading.Thread(target=_worker_sim, daemon=True)
+            a._worker_thread = wt
+            wt.start()
+            while not worker_tids:
+                time.sleep(0.01)
+            owner_tid = worker_tids[0]
+
+            # Wrap broker modify through ExnessTerminal owner-thread dispatcher
+            orig_mod_sl = broker.modify_position_sl
+            broker.modify_position_sl = lambda sl: a.run_on_terminal_thread(lambda: orig_mod_sl(sl))  # type: ignore[method-assign]
+            orig_mod_tp = broker.modify_position_tp
+            broker.modify_position_tp = lambda tp: a.run_on_terminal_thread(lambda: orig_mod_tp(tp))  # type: ignore[method-assign]
+
+            trade = Trade("sell", 3754.71, 3739.55, 3759.55, 0.01, "2026-12-04T21:28:37", status="open")
+            a.engine.active_trade = trade
+
+            # Case A: Broker refuses update -> apply_confirmed_sl_change MUST return False, keep SL 3759.55, and advisor MUST NOT lie
+            assert a.engine.apply_confirmed_sl_change(trade, 3753.32, user_confirmed=True) is False
+            assert trade.sl == 3759.55
+            adv = TradingAdvisor(cfg)
+            item = adv.analyze_open_trade(
+                {"live_price": 3750.40, "open_trade": {"side": "sell", "entry": 3754.71, "tp": 3739.55, "sl": 3759.55, "trailing_on": False}}
+            )
+            assert item is not None and item.action == "modify_sl"
+            adv.pending_advice = item
+            honest_err = adv.execute_confirmed_advice("kar do", a.engine, live_price=3750.40)
+            assert honest_err is not None and "confirm nahi ho saka" in honest_err and "kar diya hai" not in honest_err
+
+            # Case B: Broker accepts update across threads -> executes strictly on worker_tid and confirms
+            broker.ignore_update = False
+            adv.pending_advice = adv.analyze_open_trade(
+                {"live_price": 3750.40, "open_trade": {"side": "sell", "entry": 3754.71, "tp": 3739.55, "sl": 3759.55, "trailing_on": False}}
+            )
+            seen_call_tids.clear()
+            ok_reply = adv.execute_confirmed_advice("kar do", a.engine, live_price=3750.40)
+            assert ok_reply is not None and "trail kar diya hai" in ok_reply
+            assert broker.positions[0]["sl_price"] == trade.sl
+            assert abs(trade.sl - 3753.20) <= 0.1 and owner_tid in seen_call_tids
+
+            # Case C: Direct Urdu/English command without pending_advice updates live position via LiveVoiceEngine
+            eng = LiveVoiceEngine(
+                cfg,
+                a.state,
+                state_provider=lambda: {"live_price": 3750.00, "open_trade": {"side": "sell", "entry": 3754.71, "tp": 3739.55, "sl": trade.sl}},
+                trade_engine=a.engine,
+                project_root=root,
+                enable_audio_io=False,
+                user_settings_path=root / "us.json",
+            )
+            try:
+                eng.handle_user_transcript("TP 3741.50 kar do", source="chat")
+                assert broker.positions[0]["tp_price"] == 3741.50 and trade.tp == 3741.50
+                assert any("3741.50" in m.get("text", "") for m in eng.get_chat_history() if m.get("role") == "agent")
+            finally:
+                eng.stop()
+        finally:
+            stop_worker.set()
+            a.state.request_stop()
+            a.voice.stop()
+
+
+def test_2026_12_04_full_answer_once_in_chat_before_choppy_append() -> None:
+    """Multi-sentence LLM reply appears once as a complete answer in Live Chat (zero choppy append typing) synced with voice."""
+    import types
+    import numpy as np
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["voice"]["call_enabled"] = False
+    cfg["voice"]["narration_enabled"] = False
+    cfg["voice_optimization"]["chat_voice_sync"] = True
+    cfg["voice_optimization"]["chat_voice_sync_timeout_seconds"] = 3.0
+    state = AgentState(cfg)
+    state.set_running(True)
+
+    emitted_entries: list[dict] = []
+    audio_starts: list[float] = []
+    audio_done = threading.Event()
+
+    class _MockStream:
+        def __init__(self) -> None:
+            self._wrote = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def write(self, _blk):
+            if not self._wrote:
+                self._wrote = True
+                audio_starts.append(time.perf_counter())
+            audio_done.set()
+
+        def abort(self, **_kw):
+            pass
+
+        def stop(self, **_kw):
+            pass
+
+        def close(self, **_kw):
+            pass
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.OutputStream = lambda **_kw: _MockStream()  # type: ignore[attr-defined]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        eng = LiveVoiceEngine(
+            cfg,
+            state,
+            state_provider=lambda: {"live_price": 3750.0},
+            project_root=root,
+            enable_audio_io=True,
+            user_settings_path=root / "us.json",
+            on_chat_message=lambda msg: emitted_entries.append((time.perf_counter(), dict(msg))),  # type: ignore[arg-type]
+        )
+        try:
+            eng.tts._initialized = True
+            eng.tts.warmup_connection = lambda: None  # type: ignore[method-assign]
+            spoken_chunks: list[str] = []
+
+            def _mock_stream(prepared_txt, _voice, *, on_audio_start=None, **_kw):
+                time.sleep(0.05)
+                with fake_sd.OutputStream() as st:
+                    if on_audio_start is not None:
+                        on_audio_start()
+                    st.write(np.zeros((256, 1), dtype=np.float32))
+                spoken_chunks.append(prepared_txt)
+                return {"status": "SPOKEN", "buffer_ms": 40.0, "first_audio_ms": 50.0, "error": ""}
+
+            eng.tts._stream_edge_live_once = _mock_stream  # type: ignore[method-assign]
+
+            def _mock_prefetch_pcm(prepared_txt, _voice, **_kw):
+                time.sleep(0.03)
+                spoken_chunks.append(prepared_txt)
+                return np.zeros(256, dtype=np.float32), 24000
+
+            eng.tts._fetch_edge_pcm = _mock_prefetch_pcm  # type: ignore[method-assign]
+
+            def _four_sentences(**_kw):
+                yield "Pehla jumla hai."
+                yield "Doosra jumla hai."
+                yield "Teesra jumla hai."
+                yield "Chautha jumla hai."
+
+            eng.llm.stream_reply = _four_sentences  # type: ignore[method-assign]
+
+            with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                eng.handle_user_transcript("Gold ka haal batao?", source="chat")
+                deadline = time.monotonic() + 4.0
+                while len(spoken_chunks) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.03)
+
+            agent_msgs = [m for _, m in emitted_entries if m.get("role") == "agent"]
+            agent_times = [t for t, m in emitted_entries if m.get("role") == "agent"]
+            assert len(agent_msgs) == 1, f"Expected single complete reply, got choppy updates: {agent_msgs}"
+            assert agent_msgs[0].get("append") is False
+            assert agent_msgs[0]["text"] == "Pehla jumla hai. Doosra jumla hai. Teesra jumla hai. Chautha jumla hai."
+            assert len(spoken_chunks) == 4 and len(audio_starts) >= 1
+            assert abs(agent_times[0] - audio_starts[0]) < 0.1
+        finally:
+            eng.stop()
+
+
 def main() -> int:
     tests = [obj for name, obj in sorted(globals().items()) if name.startswith("test_") and callable(obj)]
     passed = 0

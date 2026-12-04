@@ -6,12 +6,13 @@ import ctypes
 from datetime import datetime
 import os
 from pathlib import Path
+import queue
 import signal
 import sys
 import time
 import threading
 import traceback
-from typing import Any
+from typing import Any, Callable
 
 from ai_advisor import AIAdvisor
 from config_loader import load_config, load_config_safe, save_risk_settings
@@ -154,6 +155,9 @@ class Agent:
         self.news = NewsFilter(self.config)
         self.ai = AIAdvisor(self.config, project_root=root_dir)
         self.terminal = ExnessTerminal(self.config)
+        if hasattr(self.terminal, "set_thread_dispatcher"):
+            self.terminal.set_thread_dispatcher(self.run_on_terminal_thread)
+        self._terminal_ops_queue: queue.Queue[tuple[Callable[[], Any], threading.Event, dict[str, Any]]] = queue.Queue()
         self.strategy = build_strategy(self.config, cache_path=cache_path)
         self.strategy.rr_ratio = user_rr
         self.risk_gate = RiskGate(self.config, project_root=root_dir)
@@ -174,6 +178,7 @@ class Agent:
             news_status_fn=lambda: self._last_news_status,
             spread_fn=lambda: self._last_spread,
             ai_confidence_fn=lambda: self._last_ai_confidence,
+            on_idle_pump=self.drain_terminal_ops,
         )
 
         self._lock_path = root_dir / LOCK_FILE
@@ -658,10 +663,41 @@ class Agent:
                 except Exception:
                     pass
 
+    def drain_terminal_ops(self) -> None:
+        """Executes queued browser/terminal actions on the Playwright owner thread."""
+        while True:
+            try:
+                fn, done_ev, box = self._terminal_ops_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                box["result"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done_ev.set()
+
+    def run_on_terminal_thread(self, fn: Callable[[], Any], timeout_s: float = 20.0) -> Any:
+        """Marshals Playwright actions from chat/voice threads onto the agent worker thread."""
+        worker = self._worker_thread
+        if worker is not None and threading.get_ident() == worker.ident:
+            return fn()
+        if worker is None or not worker.is_alive() or not self.state.running or self.state.stop_requested:
+            raise TerminalError("Agent browser loop is stopped - press START first.")
+        done_ev = threading.Event()
+        box: dict[str, Any] = {}
+        self._terminal_ops_queue.put((fn, done_ev, box))
+        if not done_ev.wait(timeout=max(1.0, float(timeout_s))):
+            raise TerminalError("Terminal action timed out waiting for Exness browser thread.")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
     def _sleep_poll(self, seconds: float, *, collect_candles: bool = False, poll_step: float = 2.0) -> None:
         end = time.monotonic() + max(0.0, seconds)
         last_sample = 0.0
         while not self.state.stop_requested and time.monotonic() < end:
+            self.drain_terminal_ops()
             if collect_candles and (time.monotonic() - last_sample) >= poll_step:
                 last_sample = time.monotonic()
                 try:
@@ -670,7 +706,19 @@ class Agent:
                         self.strategy.on_price(p)
                 except Exception:
                     pass
-            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+            rem = max(0.0, end - time.monotonic())
+            if rem <= 0:
+                break
+            try:
+                fn, done_ev, box = self._terminal_ops_queue.get(timeout=min(0.1, rem))
+            except queue.Empty:
+                continue
+            try:
+                box["result"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done_ev.set()
 
     def _run(self) -> None:
         if not _take_lock(self._lock_path, check_dead_pid=True):
@@ -774,6 +822,7 @@ class Agent:
         )
 
         while not self.state.stop_requested:
+            self.drain_terminal_ops()
             now_mono = time.monotonic()
             if now_mono - self._last_heartbeat >= LOCK_HEARTBEAT_SECONDS:
                 _heartbeat_lock(self._lock_path)
@@ -1114,6 +1163,13 @@ class Agent:
                 self._sleep_poll(poll_s)
 
     def _shutdown(self) -> None:
+        while True:
+            try:
+                _fn, done_ev, box = self._terminal_ops_queue.get_nowait()
+            except queue.Empty:
+                break
+            box["error"] = TerminalError("Agent shutting down.")
+            done_ev.set()
         self._stop_voice_first()
         try:
             self.terminal.close()

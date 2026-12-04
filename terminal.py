@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import threading
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from playwright.sync_api import Browser, BrowserContext, Locator, Page, Playwright, sync_playwright
+
+_T = TypeVar("_T")
 
 _QAMAR_LINK = 9223
 LOCATE_TIMEOUT_MS = 3000
@@ -84,6 +87,8 @@ class ExnessTerminal:
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self._attached: bool = False
+        self._owner_thread_id: int | None = None
+        self._thread_dispatcher: Callable[[Callable[[], Any]], Any] | None = None
         self.dom_retry_wait_seconds: float = float(term_cfg.get("dom_retry_wait_seconds", 1.0))
         self.page_change_log_path: Path = PROJECT_ROOT / "page_changes.jsonl"
         self.last_account_id: str | None = None
@@ -167,9 +172,22 @@ class ExnessTerminal:
         except Exception:
             pass
 
+    def set_thread_dispatcher(self, dispatcher: Callable[[Callable[[], Any]], Any] | None) -> None:
+        """Registers a callback that runs Playwright actions on the browser owner thread."""
+        self._thread_dispatcher = dispatcher
+
+    def _on_owner_thread(self, fn: Callable[[], _T]) -> _T:
+        owner_tid = self._owner_thread_id
+        if owner_tid is not None and threading.get_ident() != owner_tid:
+            if self._thread_dispatcher is not None:
+                return self._thread_dispatcher(fn)
+            raise TerminalError("Terminal browser action called from wrong thread without dispatcher.")
+        return fn()
+
     def start(self) -> None:
         """Qamar browser kholta ya attach karta hai aur Exness terminal tayyar karta hai."""
         self.close()
+        self._owner_thread_id = threading.get_ident()
         self._pw = sync_playwright().start()
         try:
             if not self._try_attach():
@@ -261,6 +279,7 @@ class ExnessTerminal:
             self._context = None
             self._page = None
             self._attached = False
+            self._owner_thread_id = None
             if self._pw is not None:
                 try:
                     self._pw.stop()
@@ -490,6 +509,9 @@ class ExnessTerminal:
         return buy_val, sell_val
 
     def get_mid_price(self) -> float | None:
+        return self._on_owner_thread(self._get_mid_price_impl)
+
+    def _get_mid_price_impl(self) -> float | None:
         buy_val, sell_val = self.get_prices()
         if buy_val is None or sell_val is None:
             return None
@@ -497,6 +519,9 @@ class ExnessTerminal:
 
     def get_spread(self) -> float | None:
         """Returns live bid/ask price spread (broker execution offset)."""
+        return self._on_owner_thread(self._get_spread_impl)
+
+    def _get_spread_impl(self) -> float | None:
         buy_val, sell_val = self.get_prices()
         if buy_val is None or sell_val is None:
             return None
@@ -504,6 +529,9 @@ class ExnessTerminal:
 
     def get_account_metrics(self) -> dict[str, float | None]:
         """Reads live balance and equity from Exness Web Terminal body text."""
+        return self._on_owner_thread(self._get_account_metrics_impl)
+
+    def _get_account_metrics_impl(self) -> dict[str, float | None]:
         page = self._require_page()
         try:
             body_text = page.locator("body").inner_text(timeout=2000)
@@ -536,6 +564,9 @@ class ExnessTerminal:
 
     def get_account_id(self) -> str | None:
         """Reads active Exness account number (#XXXXXXX) freshly from terminal DOM."""
+        return self._on_owner_thread(self._get_account_id_impl)
+
+    def _get_account_id_impl(self) -> str | None:
         page = self._require_page()
         selectors = [
             "[data-test*='account' i]",
@@ -643,18 +674,23 @@ class ExnessTerminal:
             pass
 
     def _first_exness_open_row(self, page: Page) -> Locator | None:
-        rows = page.locator(
-            "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])"
-        )
-        try:
-            count = rows.count()
-            for idx in range(count):
-                row = rows.nth(idx)
-                row_text = self._read_row_text(row)
-                if self.symbol_key in row_text.upper():
-                    return row
-        except Exception:
-            return None
+        for selector in (
+            "[id$='-panel-open'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])",
+            "[id$='-panel-open'] [data-test^='portfolio_list_group_row_']",
+        ):
+            rows = page.locator(selector)
+            try:
+                count = rows.count()
+                for idx in range(count):
+                    row = rows.nth(idx)
+                    row_text = self._read_row_text(row)
+                    if self.symbol_key in row_text.upper():
+                        return row
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "different thread" in msg or "greenlet" in msg:
+                    raise TerminalError(f"Playwright thread mismatch: {exc}") from exc
+                continue
         return None
 
     def _parse_portfolio_row(self, row: Locator) -> dict[str, Any] | None:
@@ -729,6 +765,9 @@ class ExnessTerminal:
 
     def get_open_positions(self) -> list[dict[str, Any]]:
         """Exness Open panel aur standard table rows mein se XAU open positions parhta hai."""
+        return self._on_owner_thread(self._get_open_positions_impl)
+
+    def _get_open_positions_impl(self) -> list[dict[str, Any]]:
         page = self._require_page()
         positions: list[dict[str, Any]] = []
         try:
@@ -821,6 +860,9 @@ class ExnessTerminal:
 
     def get_closed_positions(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """Reads recently closed XAU/USD orders (realized P/L) from Exness Closed tab safely."""
+        return self._on_owner_thread(lambda: self._get_closed_positions_impl(limit=limit))
+
+    def _get_closed_positions_impl(self, *, limit: int = 20) -> list[dict[str, Any]]:
         page = self._page
         if page is None or page.is_closed():
             return []
@@ -925,13 +967,25 @@ class ExnessTerminal:
         self, page: Page, row: Locator, tp: float | None, sl: float | None
     ) -> None:
         self._dismiss_modify_popup_if_open(page)
-        mod_btn = row.locator("[data-test='portfolio-order-modify-btn']")
-        if mod_btn.count() > 0 and mod_btn.first.is_visible():
-            mod_btn.first.click(timeout=LOCATE_TIMEOUT_MS)
-        else:
-            row.locator("[data-test='tp'] button, [data-test='sl'] button").first.click(
-                timeout=LOCATE_TIMEOUT_MS
-            )
+        opened = False
+        for btn_loc in (
+            row.locator("[data-test='portfolio-order-modify-btn']"),
+            row.locator("button[aria-label*='modify' i], button[aria-label*='edit' i]"),
+            row.locator("[data-test='tp'] button, [data-test='sl'] button"),
+        ):
+            try:
+                if btn_loc.count() > 0 and btn_loc.first.is_visible():
+                    try:
+                        btn_loc.first.scroll_into_view_if_needed(timeout=1000)
+                    except Exception:
+                        pass
+                    btn_loc.first.click(timeout=LOCATE_TIMEOUT_MS)
+                    opened = True
+                    break
+            except Exception:
+                continue
+        if not opened:
+            raise TerminalError("Exness modify button not found on open position row.")
 
         popup = page.locator("[data-test='order-modify-popup']")
         try:
@@ -943,40 +997,63 @@ class ExnessTerminal:
             if tp is not None:
                 tp_inp = popup.locator("[data-test='modify-desktop-tp'] input")
                 tp_inp.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
-                self._fill_and_verify(tp_inp, tp, ".2f", 0.01, "Take Profit", press_enter=False)
+                self._fill_and_verify(tp_inp, tp, ".2f", 0.01, "Take Profit", press_enter=True)
             if sl is not None:
                 sl_inp = popup.locator("[data-test='modify-desktop-sl'] input")
                 sl_inp.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
-                self._fill_and_verify(sl_inp, sl, ".2f", 0.01, "Stop Loss", press_enter=False)
+                self._fill_and_verify(sl_inp, sl, ".2f", 0.01, "Stop Loss", press_enter=True)
 
             apply_btn = popup.locator("[data-test='order-modify-desktop-apply-button'] button")
             if apply_btn.count() == 0:
                 apply_btn = popup.get_by_role(
                     "button", name=re.compile(r"modify position|save|apply", re.IGNORECASE)
                 )
+            apply_btn.first.wait_for(state="visible", timeout=LOCATE_TIMEOUT_MS)
+            btn_wait = time.monotonic() + 1.5
+            while time.monotonic() < btn_wait:
+                try:
+                    if apply_btn.first.is_enabled():
+                        break
+                except Exception:
+                    break
+                time.sleep(0.1)
+            if not apply_btn.first.is_enabled():
+                err_txt = re.sub(r"\s+", " ", self._read_row_text(popup))[:180]
+                raise TerminalError(f"Exness rejected TP/SL value (Apply disabled): {err_txt}")
             apply_btn.first.click(timeout=LOCATE_TIMEOUT_MS)
             try:
-                popup.wait_for(state="hidden", timeout=LOCATE_TIMEOUT_MS)
+                popup.wait_for(state="hidden", timeout=4000)
             except Exception as exc:
-                raise TerminalError("Exness rejected the TP/SL modification.") from exc
-            time.sleep(0.4)
-            self._dismiss_modify_popup_if_open(page)
-            if tp is not None:
-                tp_cell = row.locator("[data-test='tp']")
-                if tp_cell.count() > 0:
-                    actual_tp = _parse_number(self._read_row_text(tp_cell.first))
-                    if actual_tp is None or abs(actual_tp - tp) > 0.25:
+                err_txt = re.sub(r"\s+", " ", self._read_row_text(popup))[:180]
+                raise TerminalError(f"Exness rejected the TP/SL modification: {err_txt}") from exc
+
+            # Poll fresh broker row up to 3.0s until Exness UI confirms updated TP/SL cell
+            verify_deadline = time.monotonic() + 3.0
+            last_tp: float | None = None
+            last_sl: float | None = None
+            while True:
+                fresh_row = self._first_exness_open_row(page) or row
+                tp_ok = True
+                sl_ok = True
+                if tp is not None:
+                    tp_cell = fresh_row.locator("[data-test='tp']")
+                    last_tp = _parse_number(self._read_row_text(tp_cell.first)) if tp_cell.count() > 0 else None
+                    tp_ok = last_tp is not None and abs(last_tp - tp) <= 0.25
+                if sl is not None:
+                    sl_cell = fresh_row.locator("[data-test='sl']")
+                    last_sl = _parse_number(self._read_row_text(sl_cell.first)) if sl_cell.count() > 0 else None
+                    sl_ok = last_sl is not None and abs(last_sl - sl) <= 0.25
+                if tp_ok and sl_ok:
+                    break
+                if time.monotonic() >= verify_deadline:
+                    if tp is not None and not tp_ok:
                         raise TerminalError(
-                            f"Take Profit mismatch on broker row: expected {tp:.2f}, saw {actual_tp}"
+                            f"Take Profit mismatch on broker row: expected {tp:.2f}, saw {last_tp}"
                         )
-            if sl is not None:
-                sl_cell = row.locator("[data-test='sl']")
-                if sl_cell.count() > 0:
-                    actual_sl = _parse_number(self._read_row_text(sl_cell.first))
-                    if actual_sl is None or abs(actual_sl - sl) > 0.25:
-                        raise TerminalError(
-                            f"Stop Loss mismatch on broker row: expected {sl:.2f}, saw {actual_sl}"
-                        )
+                    raise TerminalError(
+                        f"Stop Loss mismatch on broker row: expected {sl:.2f}, saw {last_sl}"
+                    )
+                time.sleep(0.25)
         except TerminalError:
             self._dismiss_modify_popup_if_open(page)
             raise
@@ -986,6 +1063,9 @@ class ExnessTerminal:
 
     def set_tp_sl(self, tp: float, sl: float) -> None:
         """Khuli trade par TP/SL set karta hai (Exness Modify popup ya fallback fields)."""
+        self._on_owner_thread(lambda: self._set_tp_sl_impl(tp, sl))
+
+    def _set_tp_sl_impl(self, tp: float, sl: float) -> None:
         page = self._require_page()
         self._ensure_open_tab_visible(page)
         exness_row = self._first_exness_open_row(page)
@@ -1000,6 +1080,9 @@ class ExnessTerminal:
 
     def modify_position_sl(self, new_sl: float) -> None:
         """Trailing ke liye XAU wali pehli open position par Stop Loss update karta hai."""
+        self._on_owner_thread(lambda: self._modify_position_sl_impl(new_sl))
+
+    def _modify_position_sl_impl(self, new_sl: float) -> None:
         page = self._require_page()
         self._dismiss_modify_popup_if_open(page)
         self._ensure_open_tab_visible(page)
@@ -1007,9 +1090,13 @@ class ExnessTerminal:
         if exness_row is not None:
             self._modify_exness_open_row(page, exness_row, tp=None, sl=new_sl)
             return
+        raise TerminalError("No open XAU position found in Exness terminal to update Stop Loss.")
 
     def modify_position_tp(self, new_tp: float) -> None:
         """User ki ijazat ke baad XAU wali pehli open position par Take Profit update karta hai."""
+        self._on_owner_thread(lambda: self._modify_position_tp_impl(new_tp))
+
+    def _modify_position_tp_impl(self, new_tp: float) -> None:
         page = self._require_page()
         self._dismiss_modify_popup_if_open(page)
         self._ensure_open_tab_visible(page)
@@ -1017,40 +1104,13 @@ class ExnessTerminal:
         if exness_row is not None:
             self._modify_exness_open_row(page, exness_row, tp=new_tp, sl=None)
             return
-        tp_field = self._find_first_available_input(["Take Profit", "TP"])
-        self._fill_and_verify(tp_field, new_tp, ".2f", 0.01, "Take Profit")
-
-        rows = page.locator("table tbody tr")
-        count = rows.count()
-        target_row: Locator | None = None
-        for idx in range(count):
-            row = rows.nth(idx)
-            if self.symbol_key in row.inner_text(timeout=1500).upper():
-                target_row = row
-                break
-        if target_row is None:
-            raise TerminalError("No open XAU position found for trailing SL.")
-
-        target_row.click(timeout=LOCATE_TIMEOUT_MS)
-        time.sleep(0.5)
-        sl_field = self._find_first_available_input(["Stop Loss", "SL"])
-        self._fill_and_verify(sl_field, new_sl, ".2f", 0.01, "Trailing SL")
-
-        save_pattern = re.compile(r"(modify|save|apply|confirm|update)", re.IGNORECASE)
-        for strategy in (
-            page.get_by_role("button", name=save_pattern),
-            page.locator("button", has_text=save_pattern),
-        ):
-            try:
-                strategy.wait_for(state="visible", timeout=1500)
-                strategy.click(timeout=LOCATE_TIMEOUT_MS)
-                time.sleep(0.5)
-                break
-            except Exception:
-                continue
+        raise TerminalError("No open XAU position found in Exness terminal to update Take Profit.")
 
     def close_first_position(self) -> bool:
         """Emergency close: pehli XAU position row par close button dabata hai."""
+        return self._on_owner_thread(self._close_first_position_impl)
+
+    def _close_first_position_impl(self) -> bool:
         page = self._require_page()
         try:
             self._dismiss_modify_popup_if_open(page)

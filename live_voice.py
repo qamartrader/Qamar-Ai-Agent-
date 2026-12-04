@@ -193,7 +193,8 @@ ASSISTANT & FOLDER TOOLS RULE:
 
 TRADING GROUNDING & ADVISOR RULE:
 - Never invent prices, levels, or trades; cite ONLY exact facts from LIVE_TRADING_STATE or tool results.
-- When an open trade exists, give actionable mashwara (whether to hold/close/trail/adjust TP, WITH clear reason + what happens if ignored) and ask permission before suggesting changes — never pretend you modified a trade without user confirmation."""
+- Never execute or claim you executed SL, TP, or trade close inside text generation — live broker actions are executed ONLY by verified terminal handlers.
+- When an open trade exists, give actionable mashwara (whether to hold/close/trail/adjust TP, WITH clear reason + what happens if ignored) and ask permission before suggesting changes — never pretend you modified a trade without verified broker confirmation."""
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
 _URDU_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
@@ -3187,10 +3188,9 @@ class LiveVoiceEngine:
                 self._cancel_speech.clear()
             self._speech_busy.set()
             turn_id = self._next_turn_id("agent")
-            chunk_idx = 0
-            last_sync: _PendingChatSync | None = None
             try:
                 snap = self._snapshot()
+                sentences: list[str] = []
                 for sent in self.llm.stream_reply(
                     user_text=user_text,
                     snapshot=snap,
@@ -3205,45 +3205,51 @@ class LiveVoiceEngine:
                     spoken_sent = self._first_sentence_only(sent) if norm_kind == "commentary" else sanitize_spoken_text(sent)
                     if not spoken_sent:
                         continue
-                    if norm_kind == "commentary":
-                        with self._state_lock:
-                            if spoken_sent == self._last_commentary_text and (
-                                time.monotonic() - self._last_commentary_spoken_mono
-                            ) < 180.0:
-                                break
-                            self._last_commentary_text = spoken_sent
-                            self._last_commentary_spoken_mono = time.monotonic()
-                            self._last_commentary_key = self._commentary_signature(snap)
-                    emit_fn = (
-                        lambda txt=spoken_sent, src=source, tid=turn_id, app=(chunk_idx > 0): self._emit_chat(
-                            "agent",
-                            txt,
-                            source=src,
-                            turn_id=tid,
-                            append=app,
-                        )
-                    )
-                    self._last_spoken_sentence = spoken_sent
-                    chunk_idx += 1
-                    if self.can_speak_for_kind(norm_kind):
-                        sync_obj: _PendingChatSync | None = None
-                        if self._should_sync_chat_with_voice(norm_kind):
-                            sync_obj = _PendingChatSync(
-                                emit_fn,
-                                timeout_s=self.chat_voice_sync_timeout_seconds,
-                                prev_sync=last_sync,
-                            )
-                            last_sync = sync_obj
-                        else:
-                            emit_fn()
-                        self._last_spoke_mono = time.monotonic()
-                        queued = self._enqueue_chunks(spoken_sent, kind=norm_kind, on_audio_start=sync_obj)
-                        if sync_obj is not None and queued == 0:
-                            sync_obj.release()
-                    else:
-                        emit_fn()
+                    sentences.append(spoken_sent)
                     if norm_kind == "commentary":
                         break
+
+                full_reply = sanitize_spoken_text(" ".join(sentences))
+                if not full_reply or self._cancel_speech.is_set() or self._stop_all.is_set():
+                    return
+                if norm_kind == "commentary":
+                    with self._state_lock:
+                        if full_reply == self._last_commentary_text and (
+                            time.monotonic() - self._last_commentary_spoken_mono
+                        ) < 180.0:
+                            return
+                        self._last_commentary_text = full_reply
+                        self._last_commentary_spoken_mono = time.monotonic()
+                        self._last_commentary_key = self._commentary_signature(snap)
+
+                emit_fn = (
+                    lambda txt=full_reply, src=source, tid=turn_id: self._emit_chat(
+                        "agent",
+                        txt,
+                        source=src,
+                        turn_id=tid,
+                        append=False,
+                    )
+                )
+                self._last_spoken_sentence = full_reply
+                if self.can_speak_for_kind(norm_kind):
+                    sync_obj: _PendingChatSync | None = None
+                    if self._should_sync_chat_with_voice(norm_kind):
+                        sync_obj = _PendingChatSync(
+                            emit_fn,
+                            timeout_s=self.chat_voice_sync_timeout_seconds,
+                        )
+                    else:
+                        emit_fn()
+                    self._last_spoke_mono = time.monotonic()
+                    queued_total = 0
+                    for s_idx, spoken_part in enumerate(sentences):
+                        hook = sync_obj if (s_idx == 0 and queued_total == 0) else None
+                        queued_total += self._enqueue_chunks(spoken_part, kind=norm_kind, on_audio_start=hook)
+                    if sync_obj is not None and queued_total == 0:
+                        sync_obj.release()
+                else:
+                    emit_fn()
             finally:
                 self._speech_busy.clear()
                 if norm_kind == "chat":
@@ -3337,14 +3343,26 @@ class LiveVoiceEngine:
                         self._emit_and_speak_chat_reply("Theek hai, dobara saaf lafzon mein bol dein.", source=source)
                         return True
 
-                if self.advisor.pending_advice is not None and self.trade_engine is not None:
+                if self.trade_engine is not None:
                     snap = self._snapshot()
-                    reply = self.advisor.execute_confirmed_advice(
-                        clean, self.trade_engine, live_price=snap.get("live_price")
-                    )
-                    if reply:
-                        self._emit_and_speak_chat_reply(reply, source=source)
-                        return True
+                    direct_cmd = self.advisor.parse_direct_trade_command(clean)
+                    if direct_cmd is not None and (direct_cmd[1] is not None or self.advisor.pending_advice is None):
+                        reply = self.advisor.execute_direct_command(clean, self.trade_engine, snapshot=snap)
+                        if reply:
+                            self._emit_and_speak_chat_reply(reply, source=source)
+                            return True
+                    if self.advisor.pending_advice is not None:
+                        reply = self.advisor.execute_confirmed_advice(
+                            clean, self.trade_engine, live_price=snap.get("live_price")
+                        )
+                        if reply:
+                            self._emit_and_speak_chat_reply(reply, source=source)
+                            return True
+                    if direct_cmd is not None:
+                        reply = self.advisor.execute_direct_command(clean, self.trade_engine, snapshot=snap)
+                        if reply:
+                            self._emit_and_speak_chat_reply(reply, source=source)
+                            return True
                 self._speak_streaming_prompt(user_text=clean, prompt_kind="chat", source=source)
             finally:
                 with self._state_lock:

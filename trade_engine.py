@@ -91,6 +91,7 @@ class TradeEngine:
         news_status_fn: Callable[[], str] | None = None,
         spread_fn: Callable[[], float | None] | None = None,
         ai_confidence_fn: Callable[[], int | None] | None = None,
+        on_idle_pump: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -104,6 +105,7 @@ class TradeEngine:
         self.news_status_fn = news_status_fn
         self.spread_fn = spread_fn
         self.ai_confidence_fn = ai_confidence_fn
+        self.on_idle_pump = on_idle_pump
 
         trading = config.get("trading", {})
         self.poll_seconds = float(trading.get("poll_seconds", 2))
@@ -216,6 +218,33 @@ class TradeEngine:
                 except (TypeError, ValueError):
                     pass
         if live_mode or saw_sl_field or has_cur_meta:
+            return False
+        return True
+
+    def _verify_broker_tp(
+        self,
+        expected_tp: float,
+        tolerance: float = 0.25,
+        *,
+        current_positions: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Verifies broker row shows expected TP price (fail-closed when metadata present or live Exness)."""
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        has_cur_meta = any(("tp_price" in p or "has_tp" in p) for p in (current_positions or []))
+        if current_positions is not None and not has_cur_meta and not isinstance(self.terminal, ExnessTerminal):
+            return True
+        positions = list(self.terminal.get_open_positions() or [])
+        saw_tp_field = False
+        for pos in positions:
+            tp_val = pos.get("tp_price")
+            if tp_val is not None:
+                saw_tp_field = True
+                try:
+                    if abs(float(tp_val) - float(expected_tp)) <= tolerance:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        if live_mode or saw_tp_field or has_cur_meta:
             return False
         return True
 
@@ -577,7 +606,13 @@ class TradeEngine:
     def _sleep_interruptible(self, seconds: float) -> None:
         end = time.monotonic() + max(0.0, seconds)
         while not self.state.stop_requested and time.monotonic() < end:
-            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+            if self.on_idle_pump is not None:
+                try:
+                    self.on_idle_pump()
+                except Exception:
+                    pass
+            step = 0.1 if self.on_idle_pump is not None else 0.5
+            time.sleep(min(step, max(0.0, end - time.monotonic())))
 
     def _close(self, trade: Trade, status: str, reason: str, price: float | None = None) -> str:
         trade.status = status
@@ -1456,43 +1491,79 @@ class TradeEngine:
         )
         return "continue"
 
-    def apply_confirmed_tp_change(self, trade: Trade, new_tp: float, *, user_confirmed: bool = False) -> bool:
-        """Modifies open trade TP ONLY after explicit user confirmation."""
-        if not user_confirmed:
+    def _has_open_position_for_user_edit(self, trade: Trade | None) -> bool:
+        if trade is not None:
+            return True
+        if self.manual_trades:
+            return True
+        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
+        if live_mode:
+            return bool(self.terminal.get_open_positions())
+        return False
+
+    def apply_confirmed_tp_change(self, trade: Trade | None, new_tp: float, *, user_confirmed: bool = False) -> bool:
+        """Modifies open trade TP ONLY after explicit user confirmation and verifies broker update."""
+        if not user_confirmed or not self._has_open_position_for_user_edit(trade):
             return False
         new_tp_r = round(float(new_tp), 2)
-        live_mode = bool(getattr(self.terminal, "is_live_terminal", False))
-        if live_mode and hasattr(self.terminal, "modify_position_tp"):
+        if hasattr(self.terminal, "modify_position_tp"):
             self.terminal.modify_position_tp(new_tp_r)
-        old_tp = trade.tp
-        trade.tp = new_tp_r
-        self.state.set_trade_info(
-            f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
-        )
-        self.journal.record("user_tp_modified", side=trade.side, old_tp=old_tp, new_tp=new_tp_r)
+        if not self._verify_broker_tp(new_tp_r):
+            return False
+        if trade is not None:
+            old_tp = trade.tp
+            trade.tp = new_tp_r
+            self.state.set_trade_info(
+                f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
+            )
+            self.journal.record("user_tp_modified", side=trade.side, old_tp=old_tp, new_tp=new_tp_r)
+        else:
+            old_tp = self.manual_trades[0].get("tp") if self.manual_trades else None
+            side_m = str(self.manual_trades[0].get("side", "open")) if self.manual_trades else "open"
+            if self.manual_trades:
+                self.manual_trades[0]["tp"] = new_tp_r
+            self.state.set_trade_info(self._format_positions_banner())
+            self.journal.record("user_tp_modified", side=side_m, old_tp=old_tp, new_tp=new_tp_r)
         return True
 
-    def apply_confirmed_sl_change(self, trade: Trade, new_sl: float, *, user_confirmed: bool = False) -> bool:
-        """Modifies open trade SL ONLY after explicit user confirmation."""
-        if not user_confirmed:
+    def apply_confirmed_sl_change(self, trade: Trade | None, new_sl: float, *, user_confirmed: bool = False) -> bool:
+        """Modifies open trade SL ONLY after explicit user confirmation and verifies broker update."""
+        if not user_confirmed or not self._has_open_position_for_user_edit(trade):
             return False
         new_sl_r = round(float(new_sl), 2)
         self.terminal.modify_position_sl(new_sl_r)
-        old_sl = trade.sl
-        trade.sl = new_sl_r
-        self.state.set_trade_info(
-            f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
-        )
-        self.journal.record("user_sl_modified", side=trade.side, old_sl=old_sl, new_sl=new_sl_r)
+        if not self._verify_broker_sl(new_sl_r):
+            return False
+        if trade is not None:
+            old_sl = trade.sl
+            trade.sl = new_sl_r
+            self.state.set_trade_info(
+                f"{trade.side.upper()} {trade.volume:.2f} | Entry {trade.entry:.2f} | TP {trade.tp:.2f} | SL {trade.sl:.2f}"
+            )
+            self.journal.record("user_sl_modified", side=trade.side, old_sl=old_sl, new_sl=new_sl_r)
+        else:
+            old_sl = self.manual_trades[0].get("sl") if self.manual_trades else None
+            side_m = str(self.manual_trades[0].get("side", "open")) if self.manual_trades else "open"
+            if self.manual_trades:
+                self.manual_trades[0]["sl"] = new_sl_r
+            self.state.set_trade_info(self._format_positions_banner())
+            self.journal.record("user_sl_modified", side=side_m, old_sl=old_sl, new_sl=new_sl_r)
         return True
 
-    def apply_confirmed_close(self, trade: Trade, *, user_confirmed: bool = False, price: float | None = None) -> bool:
+    def apply_confirmed_close(self, trade: Trade | None, *, user_confirmed: bool = False, price: float | None = None) -> bool:
         """Closes open trade ONLY after explicit user confirmation."""
-        if not user_confirmed:
+        if not user_confirmed or not self._has_open_position_for_user_edit(trade):
             return False
         if not self.terminal.close_first_position():
             return False
-        self._close(trade, "closed-user", "Closed on user confirmation", price)
+        if trade is not None:
+            self._close(trade, "closed-user", "Closed on user confirmation", price)
+        else:
+            side_m = str(self.manual_trades[0].get("side", "open")) if self.manual_trades else "open"
+            if self.manual_trades:
+                self.manual_trades.pop(0)
+            self.state.set_trade_info(self._format_positions_banner())
+            self.journal.record("close", side=side_m, reason="Closed on user confirmation", close_price=price)
         return True
 
     def balance_below_point(self) -> bool:
