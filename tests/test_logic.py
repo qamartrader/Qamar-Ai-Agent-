@@ -358,14 +358,15 @@ def test_config_matches_section_6() -> None:
     assert cfg["risk"]["lots"] == {"Normal": 0.01, "Medium": 0.02, "High": 0.03, "Low": 0.005}
     assert cfg["risk"]["post_loss_action"] == "none"
     assert cfg["risk"]["balance_point"] is None
-    assert cfg["risk"]["daily_loss_limit_pct"] == 3.0
+    assert "daily_loss_limit_pct" not in cfg["risk"]
+    assert cfg["risk"]["daily_loss_limit_usd"] == 14.01
     assert cfg["risk"]["equity_drawdown_lock_pct"] == 5.0
     assert cfg["risk"]["daily_reset_timezone"] == "Asia/Karachi"
     assert cfg["risk"]["daily_reset_hour"] == 0
     assert cfg["risk"]["max_consecutive_losses"] == 3
     assert cfg["risk"]["consecutive_losses"]["max_losses"] == 3
-    assert cfg["risk"]["consecutive_losses"]["post_lock_mode"] == "small_lot"
-    assert cfg["risk"]["consecutive_losses"]["post_lock_first_trade_lot"] == 0.005
+    for removed_k in ("cooldown_minutes", "lock_duration", "lock_reset_mode", "post_lock_mode", "post_lock_first_trade_lot"):
+        assert removed_k not in cfg["risk"]["consecutive_losses"]
     assert cfg["risk"]["max_open_positions"] == 1
     assert cfg["risk"]["max_total_exposure_lots"] == 0.05
     assert cfg["ai"]["fail_open"] is False
@@ -375,6 +376,7 @@ def test_config_matches_section_6() -> None:
     assert cfg["news_filter"]["impact"] == "High"
     assert cfg["news_filter"]["fail_closed"] is True
     assert cfg["voice"]["enabled"] is True
+    assert cfg["voice"]["advisor_voice_enabled"] is True
     assert cfg["voice"]["speed"] == 1.05
     assert cfg["voice"]["mic_default"] == "off"
     assert cfg["voice"]["mic_enabled"] is False
@@ -1000,7 +1002,7 @@ def test_agent_loop_strict_single_trade_and_reanalysis_after_close() -> None:
         cfg["trading"]["poll_seconds"] = 0.01
         cfg["trading"]["trade_cooldown_seconds"] = 0.0
         cfg["strategy"]["name"] = "same_level_rule"
-        a = agent.Agent(PROJECT_ROOT / "config.yaml")
+        a = agent.Agent(PROJECT_ROOT / "config.yaml", project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
         a.config = cfg
         a.state = AgentState(cfg)
         a.voice = FakeVoice()  # type: ignore
@@ -1553,7 +1555,7 @@ def test_spread_guard_blocks_high_spread_in_agent_loop() -> None:
         cfg = _base_config()
         cfg["trading"]["poll_seconds"] = 0.01
         cfg["trading"]["max_spread"] = 0.60
-        a = agent.Agent(PROJECT_ROOT / "config.yaml")
+        a = agent.Agent(PROJECT_ROOT / "config.yaml", project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
         a.config = cfg
         a.state = AgentState(cfg)
         a.voice = FakeVoice()  # type: ignore
@@ -2174,7 +2176,7 @@ def test_agent_voice_state_includes_active_trade_and_mtf() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _base_config()
         cfg["trading"]["auto_start"] = False
-        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl")
+        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl", project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
         a.voice.stop()
         a.voice = FakeVoice()  # type: ignore
         base = datetime(2026, 12, 1, 10, 0)
@@ -2756,7 +2758,7 @@ def test_typed_chat_and_spoken_mic_sync_without_confusion() -> None:
 
 
 def test_mic_off_silence_auto_commentary_and_chat_only_mode() -> None:
-    """Acceptance Tests 1 & 3: Mic OFF default silences ALL speech/commentary while allowing silent Chat."""
+    """Voice/Advisor separation: Voice OFF mutes all audio; Mic OFF allows Advisor speech without Mic listening."""
     from live_voice import LiveVoiceEngine
 
     cfg = _base_config()
@@ -2768,12 +2770,16 @@ def test_mic_off_silence_auto_commentary_and_chat_only_mode() -> None:
         eng = LiveVoiceEngine(cfg, state, enable_audio_io=False, user_settings_path=Path(tmp) / "us.json")
         try:
             played: list[str] = []
-            eng.tts._play_pcm = lambda *_a, **_kw: played.append("AUDIO") or True  # type: ignore[method-assign]
-            eng.tts._speak_english = lambda txt, **_kw: played.append(txt) or True  # type: ignore[method-assign]
+            eng.tts.synthesize_chunk = lambda txt, **_kw: played.append(txt) or {"samples": __import__("numpy").zeros(600, dtype=__import__("numpy").float32), "sr": 24000, "status": "SPOKEN", "engine": "edge"}  # type: ignore[method-assign]
+            eng.tts._play_pcm = lambda *_a, **_kw: True  # type: ignore[method-assign]
             eng.llm.stream_reply = lambda *, user_text=None, **_kw: iter([f"Silent reply: {user_text}"])  # type: ignore[method-assign]
 
+            # Mic OFF does NOT disable Voice output, and turning Voice OFF silences everything
+            assert eng.can_listen_mic() is False
+            assert eng.can_speak_audio() is True and eng.can_speak_advisor() is True
+            eng.set_voice_enabled(False)
             assert eng.can_speak_audio() is False
-            # Proactive say, candle event, narration prompt, and typed Chat MUST NOT produce speech when Mic OFF
+
             eng.say("Market update test.")
             eng.notify_event("candle_closed", "Candle closed.")
             eng._speak_streaming_prompt(prompt_kind="narration")
@@ -2781,7 +2787,7 @@ def test_mic_off_silence_auto_commentary_and_chat_only_mode() -> None:
 
             time.sleep(0.08)
             assert eng._speak_queue.empty() and eng._pcm_queue.empty()
-            assert played == [], f"No audio allowed when Mic is OFF, got {played}"
+            assert played == [], f"No audio allowed when Voice is OFF, got {played}"
             hist = eng.get_chat_history()
             assert any("Silent reply: Gold ka price kya hai?" in m["text"] for m in hist)
         finally:
@@ -2789,7 +2795,7 @@ def test_mic_off_silence_auto_commentary_and_chat_only_mode() -> None:
 
 
 def test_mic_muse_toggle_starts_and_stop_all_speech_cuts_immediately() -> None:
-    """Acceptance Test 2: Clicking Mic ON enables speech; clicking Mic OFF runs stop_all_speech() immediately."""
+    """Mic OFF does NOT cut speaker; Voice OFF / stop_all_speech cuts active playback immediately (<0.8s)."""
     import threading
     import types
     import numpy as np
@@ -2837,8 +2843,14 @@ def test_mic_muse_toggle_starts_and_stop_all_speech_cuts_immediately() -> None:
                 eng.say("Market support ke paas hai aur bullish momentum chal raha hai.")
                 assert started.wait(timeout=3.0)
 
-                t0 = time.perf_counter()
+                # Turning Mic OFF stops listening ONLY — active speaker stream MUST stay intact
                 assert eng.set_mic_enabled(False) is False
+                assert eng.can_listen_mic() is False
+                assert eng.can_speak_audio() is True
+
+                # Turning Voice OFF cuts playback via stop_all_speech() immediately
+                t0 = time.perf_counter()
+                assert eng.set_voice_enabled(False) is False
                 elapsed = time.perf_counter() - t0
                 assert elapsed < 0.8
                 assert aborted["n"] >= 1
@@ -3082,20 +3094,21 @@ def test_stt_small_noise_filter_low_conf_confirm_and_1s_pause_vad() -> None:
 
 
 def test_commentary_dedup_brief_one_sentence_and_mic_off_gate() -> None:
-    """Acceptance: Commentary muted when Mic OFF, deduped on unchanged state, and kept to 1 short sentence."""
+    """Commentary muted when Advisor Voice OFF, speaks even when Mic OFF, deduped on unchanged state, 1 sentence."""
     from live_voice import LiveVoiceEngine
 
     cfg = _base_config()
     state = AgentState(cfg)
     eng = LiveVoiceEngine(cfg, state, enable_audio_io=False)
     try:
-        # Mic OFF -> zero commentary even if say(..., kind="commentary") called
-        assert state.mic_on is False
+        # Advisor Voice OFF -> zero commentary even if Mic or Voice is ON
+        eng.set_advisor_voice_enabled(False)
         eng.say("Gold abhi support par hai.", kind="commentary")
         assert eng._speak_queue.empty() and eng.speech_state == "IDLE"
 
-        # Mic ON -> commentary dedup skips identical sentence & keeps 1 sentence only
-        state.set_mic(True)
+        # Advisor Voice ON (with Mic OFF!) -> commentary dedup skips identical sentence & keeps 1 sentence only
+        assert state.mic_on is False
+        eng.set_advisor_voice_enabled(True)
         with eng._state_lock:
             eng._last_chat_activity_mono = time.monotonic() - 120.0
         queued_msgs: list[str] = []
@@ -3157,7 +3170,7 @@ def test_risk_gate_daily_loss_floating_karachi_reset_and_caps() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _base_config()
-        cfg["risk"]["daily_loss_limit_pct"] = 3.0
+        cfg["risk"]["daily_loss_limit_usd"] = 14.01
         cfg["risk"]["equity_drawdown_lock_pct"] = 5.0
         cfg["risk"]["max_consecutive_losses"] = 2
         cfg["risk"]["max_open_positions"] = 1
@@ -3195,7 +3208,7 @@ def test_risk_gate_daily_loss_floating_karachi_reset_and_caps() -> None:
         assert rg_reloaded.is_locked is False
 
         # Consecutive losses lock test
-        rg_reloaded.update_limits(daily_loss_limit_pct=20.0, equity_drawdown_lock_pct=20.0, max_consecutive_losses=2)
+        rg_reloaded.update_limits(daily_loss_limit_usd=100.0, equity_drawdown_lock_pct=20.0, max_consecutive_losses=2)
         rg_reloaded.record_closed_trade(side="buy", entry=3630.0, close_price=3627.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=463.96, equity=463.96, now=t2)
         assert rg_reloaded.is_locked is False
         rg_reloaded.record_closed_trade(side="buy", entry=3630.0, close_price=3627.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=460.96, equity=460.96, now=t2)
@@ -3251,7 +3264,7 @@ def test_historical_simulation_risk_gate_and_strategy() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _base_config()
-        cfg["risk"]["daily_loss_limit_pct"] = 3.0
+        cfg["risk"]["daily_loss_limit_usd"] = 14.01
         strat = LiquidityTrapStrategy(cfg)
         base = datetime(2026, 12, 1, 9, 0)
         # Feed 45 candles simulating a clean M1/M5 price path (no random data)
@@ -3499,11 +3512,11 @@ def test_acceptance_6_duplicate_order_and_concurrent_click_prevented() -> None:
 
 
 def test_acceptance_7_browser_reconnect_reconciles_without_duplicating() -> None:
-    """Acceptance 7: Browser reconnect triggers open-position reconciliation and prevents duplicate entry."""
+    """Acceptance 7: Browser reconnect reconciles recorded bot trade cleanly without duplicating entry."""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _base_config()
         cfg["trading"]["auto_start"] = False
-        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl")
+        a = agent.Agent(cache_path=Path(tmp) / "c.jsonl", project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
         a.voice.stop()
         a.voice = FakeVoice()  # type: ignore
 
@@ -3513,6 +3526,12 @@ def test_acceptance_7_browser_reconnect_reconciles_without_duplicating() -> None
         fake_term.positions = [
             {"raw": "XAU/USD Buy 0.01 3,628.00", "side": "buy", "volume": 0.01, "numbers": [0.01, 3628.00], "tp_price": 3643.0, "sl_price": 3625.0, "has_tp": True, "has_sl": True}
         ]
+        # Mark trade as opened by bot in isolated LearningJournal so reconnect resumes it (unknown positions become manual_trades)
+        from journal import LearningJournal
+        lj_tmp = LearningJournal(Path(tmp))
+        lj_tmp.record_open(symbol="XAU/USD", side="buy", lot_size=0.01, entry_price=3628.0, tp=3643.0, sl=3625.0, signal_reason="pre-reconnect")
+        a.learning_journal = lj_tmp
+        a.engine.learning_journal = lj_tmp
         reconnected = {"ok": False}
 
         def _reconnect() -> None:
@@ -3564,6 +3583,11 @@ def test_acceptance_8_panel_risk_controls_reset_and_regression() -> None:
         assert "nvidia" not in panel_src and "nemotron" not in panel_src and "nvapi" not in panel_src
         readme_src = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         assert "strict" in readme_src and "25%" in readme_src and "Reset" in readme_src
+        from check_docs_vs_config import check_docs_vs_config
+        assert check_docs_vs_config(PROJECT_ROOT) == []
+        for uf in ("README.md", "DESIGN.md", "config.yaml", "check_docs_vs_config.py"):
+            utext = (PROJECT_ROOT / uf).read_text(encoding="utf-8")
+            assert not re.search(r"\b(?:debug|port)\b", utext, re.IGNORECASE), f"Forbidden debug/port term in {uf}"
     finally:
         panel.root.destroy()
 
@@ -3822,12 +3846,13 @@ def test_docs_section8_check_docs_vs_config_matches() -> None:
 
 
 def test_live_readiness_1_custom_consecutive_losses_modes_and_per_account() -> None:
-    """Live Readiness 1: Custom consecutive losses (default 3, BE unchanged, win=0, post-lock 0.005/confirm/cooldown, per-account)."""
+    """Live Readiness 1 (2026-12-04): Zero cooldown after loss, manual-only Reset, normal lot resume, per-account."""
+    from zoneinfo import ZoneInfo
     from risk_gate import DecisionController, RiskGate
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _base_config()
-        cfg["risk"]["daily_loss_limit_pct"] = 25.0
+        cfg["risk"]["daily_loss_limit_usd"] = 100.0
         cfg["risk"]["equity_drawdown_lock_pct"] = 25.0
         rg = RiskGate(cfg, project_root=Path(tmp))
         rg.switch_account("111001")
@@ -3836,6 +3861,16 @@ def test_live_readiness_1_custom_consecutive_losses_modes_and_per_account() -> N
         # BE close does NOT increase or clear streak; win resets streak to 0
         rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=497.0, equity=497.0)
         assert rg.consecutive_losses == 1
+        # Zero cooldown after loss -> immediate next entry allowed while under consecutive limit
+        dc = DecisionController(cfg, rg, Journal(Path(tmp) / "j.jsonl"))
+        cand = TrapSignal("buy", "support", 3620.0, 4, 3629.0, 3617.0, "trap", 3, 4)
+        imm = dc.evaluate_candidate(
+            live_price=3620.0, candles_count=10, spread=0.2, news_blocked=False,
+            candidate_signal=cand, ai_enabled=False, ai_meta=None, ai_signal=cand,
+            proposed_lots=0.01, open_positions=[], balance=497.0, equity=497.0,
+        )
+        assert imm.approved is True
+
         rg.record_closed_trade(side="buy", entry=3620.0, close_price=3620.0, volume=0.01, result="closed-sl", explicit_pnl_usd=0.0, balance=497.0, equity=497.0, at_breakeven=True)
         assert rg.consecutive_losses == 1
         rg.record_closed_trade(side="buy", entry=3620.0, close_price=3630.0, volume=0.01, result="closed-tp", explicit_pnl_usd=10.0, balance=507.0, equity=507.0)
@@ -3853,50 +3888,21 @@ def test_live_readiness_1_custom_consecutive_losses_modes_and_per_account() -> N
         pre_snap = rg.status_snapshot(rr_ratio=3.0)
         assert "Lagatar losses: 2/3" in pre_snap["summary"] and "Ratio: 1:3" in pre_snap["summary"]
 
-        # 3rd consecutive loss triggers manual lock
+        # 3rd consecutive loss triggers manual-only lock (no cooldown, no auto-unlock after midnight)
         rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=498.0, equity=498.0)
         assert rg.consec_loss_locked is True and rg.is_locked is True
         snap = rg.status_snapshot(rr_ratio=3.0)
         assert "LOCKED:" in snap["summary"] and "Lagatar 3 losses" in snap["summary"]
 
-        # Manual reset unlocks & queues post_lock_mode='small_lot' (0.005 for first trade, then resumes 0.01)
+        pkt = ZoneInfo("Asia/Karachi")
+        rg.update_account(balance=498.0, equity=498.0, now=datetime(2026, 12, 5, 0, 5, tzinfo=pkt))
+        assert rg.consec_loss_locked is True, "Manual reset only — midnight must not auto-unlock"
+
+        # Manual reset unlocks cleanly & normal configured lot applies (zero post-lock small-lot or confirm hook)
         rg.manual_reset(current_equity=498.0, current_balance=498.0)
         assert rg.is_locked is False
-        assert rg.resolve_order_lots(0.01) == 0.005
-        rg.consume_post_lock_small_lot()
-        assert rg.resolve_order_lots(0.01) == 0.01
-
-        # Confirm mode requires explicit confirmation via button or 'haan'
-        rg.update_limits(
-            consecutive_losses={"max_losses": 2, "post_lock_mode": "confirm", "lock_reset_mode": "manual"}
-        )
-        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=495.0, equity=495.0)
-        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=492.0, equity=492.0)
-        assert rg.consec_loss_locked is True
-        rg.manual_reset(current_equity=492.0, current_balance=492.0)
-        assert rg.post_lock_confirm_pending is True
-        dc = DecisionController(cfg, rg, Journal(Path(tmp) / "j.jsonl"))
-        cand = TrapSignal("buy", "support", 3620.0, 4, 3629.0, 3617.0, "trap", 3, 4)
-        wait_res = dc.evaluate_candidate(
-            live_price=3620.0, candles_count=10, spread=0.2, news_blocked=False,
-            candidate_signal=cand, ai_enabled=False, ai_meta=None, ai_signal=cand,
-            proposed_lots=0.01, open_positions=[], balance=492.0, equity=492.0,
-        )
-        assert not wait_res.approved and wait_res.reason_code == "post_lock_confirmation"
-        rg.confirm_post_lock_trade()
-        assert rg.post_lock_confirm_pending is False
-
-        # Cooldown + auto unlock mode
-        rg.update_limits(
-            consecutive_losses={
-                "max_losses": 1, "lock_duration": "cooldown", "cooldown_minutes": 1, "lock_reset_mode": "auto", "post_lock_mode": "normal"
-            }
-        )
-        rg.record_closed_trade(side="buy", entry=3620.0, close_price=3617.0, volume=0.01, result="closed-sl", explicit_pnl_usd=-3.0, balance=489.0, equity=489.0)
-        assert rg.consec_loss_locked is True
-        rg.consec_lock_until = datetime(2020, 1, 1, tzinfo=rg._tz).isoformat(timespec="seconds")
-        rg.update_account(balance=489.0, equity=489.0)
-        assert rg.consec_loss_locked is False
+        assert not hasattr(rg, "resolve_order_lots")
+        assert not hasattr(rg, "post_lock_confirm_pending")
 
 
 def test_live_readiness_2_breakeven_50pct_cost_to_cost_and_trailing() -> None:
@@ -3939,7 +3945,7 @@ def test_live_readiness_3_custom_rr_ratio_live_validation_and_persistence() -> N
         shutil.copy2(PROJECT_ROOT / "config.yaml", cfg_file)
         settings_file = Path(tmp) / "user_settings.json"
 
-        agent = Agent(cfg_file, user_settings_path=settings_file)
+        agent = Agent(cfg_file, user_settings_path=settings_file, project_root=Path(tmp))
         assert agent.strategy.rr_ratio == 3.0 and agent.state.rr_ratio == 3.0
 
         # Invalid out-of-range ratios MUST be rejected while keeping current ratio
@@ -3958,7 +3964,7 @@ def test_live_readiness_3_custom_rr_ratio_live_validation_and_persistence() -> N
         assert "Ratio: 1:5" in agent.state.risk_summary
 
         # Restart Agent -> custom ratio survives via config.yaml + user_settings.json
-        agent_reloaded = Agent(cfg_file, user_settings_path=settings_file)
+        agent_reloaded = Agent(cfg_file, user_settings_path=settings_file, project_root=Path(tmp))
         assert agent_reloaded.strategy.rr_ratio == 5.0
         assert agent_reloaded.state.rr_ratio == 5.0
 
@@ -4055,6 +4061,267 @@ def test_live_readiness_5_fail_closed_gaps_volume_005_and_entry_10s() -> None:
         term.screenshot = lambda name: shots.append(name)  # type: ignore[method-assign]
         opened = engine.open_trade("buy", reason="no-confirm-test", tp=3630.0, sl=3617.0, known_positions=[])
         assert opened is None and "error_entry_unconfirmed.png" in shots
+
+
+def test_2026_12_04_usd_migration_and_zero_balance_b6_guard() -> None:
+    """2026-12-04 §1.1: One-time % -> $ migration, unset limit pause, and Zero-Balance B6 block + alert."""
+    import json
+    from risk_gate import RiskGate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "risk_state_999.json").write_text(json.dumps({"day_start_equity": 466.96}), encoding="utf-8")
+        legacy_cfg = _base_config()
+        legacy_cfg["risk"].pop("daily_loss_limit_usd", None)
+        legacy_cfg["risk"]["daily_loss_limit_pct"] = 3.0
+
+        rg = RiskGate(legacy_cfg, project_root=root, state_file=root / "rs.json")
+        assert rg.daily_loss_limit_usd == 14.01
+        assert "daily_loss_limit_pct" not in legacy_cfg["risk"]
+
+        # Also verify load_config() one-time YAML migration writes USD & strips daily_loss_limit_pct
+        yaml_mig = root / "legacy.yaml"
+        raw_txt = (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8").replace(
+            "daily_loss_limit_usd: 14.01", "daily_loss_limit_pct: 3.0"
+        )
+        yaml_mig.write_text(raw_txt, encoding="utf-8")
+        migrated_cfg = load_config(yaml_mig)
+        assert migrated_cfg["risk"]["daily_loss_limit_usd"] == 14.01
+        assert "daily_loss_limit_pct" not in migrated_cfg["risk"]
+
+        # Unreadable / zero balance MUST NOT silently disarm the dollar daily loss limit (B6)
+        snap_zero = rg.update_account(balance=0.0, equity=0.0)
+        assert snap_zero["balance_unknown"] is True
+        assert "Balance unknown" in snap_zero["summary"]
+        v0 = rg.evaluate_entry(0.01, [], balance=0.0, equity=0.0)
+        assert not v0.allowed and v0.reason_code == "balance_unknown"
+
+        v_none = rg.evaluate_entry(0.01, [], balance=None, equity=None)
+        assert not v_none.allowed and v_none.reason_code == "balance_unknown"
+
+        # Migration without any known equity leaves limit unset and forces entry pause until set
+        root2 = Path(tmp) / "no_eq"
+        root2.mkdir()
+        no_eq_cfg = _base_config()
+        no_eq_cfg["risk"].pop("daily_loss_limit_usd", None)
+        no_eq_cfg["risk"]["daily_loss_limit_pct"] = 3.0
+        rg2 = RiskGate(no_eq_cfg, project_root=root2, state_file=root2 / "rs2.json")
+        assert rg2.daily_loss_limit_usd is None
+        v_unset = rg2.evaluate_entry(0.01, [], balance=500.0, equity=500.0)
+        assert not v_unset.allowed and v_unset.reason_code == "daily_loss_unset"
+
+
+def test_2026_12_04_save_limits_panel_dialog_round_trip_and_persistence() -> None:
+    """2026-12-04 §1.4 & §2: Simplified Risk dialog, Save Limits writes disk, refreshes UI & survives restart."""
+    import shutil
+    from risk_panel import RiskPanel
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg_file = root / "config.yaml"
+        shutil.copy2(PROJECT_ROOT / "config.yaml", cfg_file)
+        us_file = root / "user_settings.json"
+
+        ag = agent.Agent(cfg_file, cache_path=root / "candles.jsonl", user_settings_path=us_file, project_root=root)
+        ag.voice.stop()
+        ag.voice = FakeVoice()  # type: ignore
+
+        panel = RiskPanel(
+            ag.config,
+            ag.state,
+            on_start=lambda: None,
+            on_kill=lambda: None,
+            on_risk_limits_save=ag.on_risk_limits_save,
+            config_path=cfg_file,
+        )
+        ag.panel = panel
+        try:
+            panel.open_risk_settings_dialog()
+            assert panel._risk_vars is not None
+            # Reversed cooldown / post-lock dropdowns MUST be gone
+            for removed_var in ("cooldown_minutes", "post_lock_first_trade_lot", "lock_duration", "lock_reset_mode", "post_lock_mode"):
+                assert removed_var not in panel._risk_vars
+
+            panel._risk_vars["rr_ratio"].set("4.5")
+            panel._risk_vars["daily_loss_limit_usd"].set("25.50")
+            panel._risk_vars["equity_drawdown_lock_pct"].set("7.5")
+            panel._risk_vars["max_consecutive_losses"].set("5")
+            panel._risk_vars["max_open_positions"].set("2")
+            panel._risk_vars["max_total_exposure_lots"].set("0.06")
+            assert panel._risk_save_fn is not None
+            panel._risk_save_fn()
+
+            # Panel status + Risk dialog text refresh immediately
+            panel._refresh_status()
+            risk_banner = panel.canvas.itemcget(panel._risk_text, "text")
+            assert "Lagatar losses: 0/5" in risk_banner and "Ratio: 1:4.5" in risk_banner and "-$25.50" in risk_banner
+
+            # Reopening dialog shows saved values (and preserves count_mode)
+            panel.open_risk_settings_dialog()
+            assert panel._risk_vars["daily_loss_limit_usd"].get() == "25.5"
+            assert panel._risk_vars["max_consecutive_losses"].get() == "5"
+            assert ag.config["risk"]["consecutive_losses"]["count_mode"] == "realized_loss_reset_on_win_ignore_be"
+
+            # Fresh Agent restart reads persisted config.yaml + user_settings.json
+            ag2 = agent.Agent(cfg_file, cache_path=root / "candles.jsonl", user_settings_path=us_file, project_root=root)
+            ag2.voice.stop()
+            assert ag2.risk_gate.daily_loss_limit_usd == 25.5
+            assert ag2.risk_gate.equity_drawdown_lock_pct == 7.5
+            assert ag2.risk_gate.max_consecutive_losses == 5
+            assert ag2.risk_gate.max_open_positions == 2
+            assert ag2.risk_gate.max_total_exposure_lots == 0.06
+            assert ag2.strategy.rr_ratio == 4.5
+
+            # Save error when config missing MUST surface visibly (never silent drop)
+            cfg_file.unlink()
+            missing_err = False
+            try:
+                ag.on_risk_limits_save({"daily_loss_limit_usd": 30.0})
+            except Exception:
+                missing_err = True
+            assert missing_err and ag.state.is_alert is True
+        finally:
+            panel.root.destroy()
+
+
+def test_2026_12_04_multi_position_manual_sync_and_account_unknown() -> None:
+    """2026-12-04 §3: Account UNKNOWN pauses cleanly; adopts ALL manual positions untouched + broker close P/L."""
+    from journal import LearningJournal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["trading"]["auto_start"] = False
+        cfg_file = root / "config.yaml"
+        import shutil
+        shutil.copy2(PROJECT_ROOT / "config.yaml", cfg_file)
+
+        ag = agent.Agent(cfg_file, cache_path=root / "c.jsonl", user_settings_path=root / "us.json", project_root=root)
+        ag.voice.stop()
+        ag.voice = FakeVoice()  # type: ignore
+
+        fake_term = FakeTerminal()
+        fake_term.is_live_terminal = True  # type: ignore[attr-defined]
+        fake_term.account_id = None  # type: ignore[attr-defined]
+        fake_term.get_account_id = lambda: fake_term.account_id  # type: ignore[attr-defined]
+        fake_term.get_equity = lambda: fake_term.equity  # type: ignore[attr-defined]
+        fake_term.balance = 500.0
+        fake_term.equity = 500.0  # type: ignore[attr-defined]
+        fake_term.closed_rows = []  # type: ignore[attr-defined]
+        fake_term.get_closed_positions = lambda limit=20: list(fake_term.closed_rows)  # type: ignore[attr-defined]
+
+        ag.terminal = fake_term  # type: ignore[assignment]
+        ag.engine.terminal = fake_term
+
+        # 1) Unreadable account ID -> UNKNOWN (never "default"), pauses entries & shows alert
+        acc = ag.sync_account(force=True)
+        assert acc == "UNKNOWN"
+        assert "UNKNOWN" in ag.state.status and ag.state.is_alert is True
+
+        # Switch to verified account and isolate learning journal
+        fake_term.account_id = "227325635"  # type: ignore[attr-defined]
+        lj = LearningJournal(root, account_id="227325635")
+        ag.learning_journal = lj
+        ag.engine.learning_journal = lj
+
+        # 2) Two manual Exness positions open -> adopt BOTH untouched (no TP/SL mod, no close), list in open_trades
+        fake_term.positions = [
+            {"id": "M1", "raw": "XAU/USD Buy 0.01 3,620.00", "side": "buy", "volume": 0.01, "numbers": [0.01, 3620.00], "tp_price": 3635.0, "sl_price": 3615.0, "has_tp": True, "has_sl": True, "pnl": 2.5},
+            {"id": "M2", "raw": "XAU/USD Sell 0.02 3,630.00", "side": "sell", "volume": 0.02, "numbers": [0.02, 3630.00], "tp_price": 3610.0, "sl_price": 3635.0, "has_tp": True, "has_sl": True, "pnl": -1.0},
+        ]
+        summary = ag.engine.sync_live_positions(fake_term.positions, live_price=3625.0)
+        assert summary["open_positions_count"] == 2
+        assert abs(summary["open_exposure_lots"] - 0.03) < 1e-6
+        assert abs(summary["floating_pnl"] - 1.5) < 1e-6
+        assert len(ag.engine.manual_trades) == 2
+        assert len(ag.state.open_trades) == 2
+        assert "[M1]" in ag.state.trade_info and "[M2]" in ag.state.trade_info
+        assert len(fake_term.modified_sls) == 0 and fake_term.closed_calls == 0
+
+        # 3) Close first manual trade on broker with verified -$4.20 P/L -> recorded without guessing from mid price
+        fake_term.closed_rows = [
+            {"id": "M1", "side": "buy", "volume": 0.01, "numbers": [0.01, 3620.00], "entry_price": 3620.0, "close_price": 3615.80, "realized_pnl": -4.20}
+        ]
+        fake_term.positions = [fake_term.positions[1]]
+        summary2 = ag.engine.sync_live_positions(fake_term.positions, live_price=3615.80)
+        assert summary2["open_positions_count"] == 1
+        assert "Manual SELL" in ag.state.trade_info
+        assert ag.risk_gate.daily_realized_pnl == -4.20
+        assert ag.risk_gate.consecutive_losses == 1
+
+
+def test_2026_12_04_advisor_voice_speaks_with_mic_off_and_surfaces_tts_errors() -> None:
+    """2026-12-04 §4: Advisor speaks with Mic OFF; Advisor Voice switch controls advisor; Edge TTS errors alert panel+journal."""
+    import numpy as np
+    from live_voice import LiveVoiceEngine
+
+    cfg = _base_config()
+    cfg["advisor"]["advise_interval_seconds"] = 0.01
+    state = AgentState(cfg)
+    state.set_running(True)
+    assert state.mic_on is False and state.voice_on is True and state.advisor_voice_on is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        j = Journal(root / "j.jsonl")
+        spoken_texts: list[str] = []
+        snap_data: dict[str, Any] = {
+            "open_trade": {"side": "buy", "entry": 3620.0, "tp": 3635.0, "sl": 3617.0},
+            "live_price": 3629.5,
+            "market_bias": "bullish",
+            "support_levels": [3618.0],
+            "resistance_levels": [3632.0],
+        }
+        eng = LiveVoiceEngine(
+            cfg,
+            state,
+            state_provider=lambda: snap_data,
+            project_root=root,
+            enable_audio_io=False,
+            user_settings_path=root / "us.json",
+            journal=j,
+        )
+        try:
+            eng.tts._initialized = True
+            eng.tts._fetch_edge_pcm = lambda txt, *_a, **_kw: (spoken_texts.append(txt) or (np.zeros(600, dtype=np.float32), 24000))  # type: ignore[method-assign]
+            eng.tts._play_pcm = lambda *_a, **_kw: True  # type: ignore[method-assign]
+
+            # 1) Mic is OFF -> Advisor speaks proactively through Edge Asad
+            advice = eng.advisor.maybe_proactive_advice(snap_data)
+            assert advice is not None
+            eng.say(advice.message, kind="advisor")
+            deadline = time.monotonic() + 2.5
+            while not spoken_texts and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(spoken_texts) >= 1, "Advisor must speak when Voice & Advisor Voice ON even with Mic OFF"
+
+            # 2) Turning Advisor Voice OFF stops advisor audio without affecting chat replies
+            eng.set_advisor_voice_enabled(False)
+            assert eng.can_speak_advisor() is False and eng.can_speak_audio() is True
+            before_n = len(spoken_texts)
+            eng.say("Ye proactive advisor audio nahi bolni chahiye.", kind="advisor")
+            time.sleep(0.12)
+            assert len(spoken_texts) == before_n
+
+            # 3) Edge TTS failure surfaces panel alert + chat message + journal record
+            eng.set_advisor_voice_enabled(True)
+            eng.tts.tts_retry = 0
+            eng.tts_retry = 0
+
+            def _fail_edge(*_a, **_kw):
+                raise RuntimeError("Edge WebSocket 503 failed")
+
+            eng.tts._fetch_edge_pcm = _fail_edge  # type: ignore[method-assign]
+            eng.say("Edge failure test alert message.", kind="advisor")
+            deadline = time.monotonic() + 2.5
+            while not state.is_alert and time.monotonic() < deadline:
+                time.sleep(0.03)
+            assert state.is_alert is True and "Edge TTS" in state.status
+            hist = eng.get_chat_history()
+            assert any(m.get("source") == "voice_error" for m in hist)
+            assert "voice_tts_error" in j.path.read_text(encoding="utf-8")
+        finally:
+            eng.stop()
 
 
 def main() -> int:

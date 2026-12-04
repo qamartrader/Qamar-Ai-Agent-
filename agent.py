@@ -29,7 +29,7 @@ from strategy import (
 )
 from terminal import ControlNotFoundError, ExnessTerminal, TerminalError
 from trade_engine import TradeEngine
-from user_settings import get_user_rr_ratio, set_user_rr_ratio
+from user_settings import get_user_rr_ratio, load_user_settings, save_user_settings, set_user_rr_ratio
 from voice import Voice
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -136,8 +136,11 @@ class Agent:
         *,
         cache_path: str | Path | None = None,
         user_settings_path: str | Path | None = None,
+        project_root: Path | None = None,
     ) -> None:
-        self._config_path = Path(config_path)
+        root_dir = Path(project_root).resolve() if project_root is not None else PROJECT_ROOT
+        self._project_root = root_dir
+        self._config_path = Path(config_path).resolve()
         self._user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
         self.config, self._config_error = load_config_safe(self._config_path)
         user_rr = get_user_rr_ratio(self.config, settings_path=self._user_settings_path)
@@ -145,15 +148,15 @@ class Agent:
         self.config.setdefault("strategy", {})["rr_ratio"] = user_rr
         self.state = AgentState(self.config)
         self.state.set_rr_ratio(user_rr)
-        self.voice = Voice(self.config, self.state)
-        self.journal = Journal(PROJECT_ROOT / "trades_log.jsonl")
-        self.learning_journal = LearningJournal(PROJECT_ROOT)
+        self.journal = Journal(root_dir / "trades_log.jsonl")
+        self.learning_journal = LearningJournal(root_dir)
+        self.voice = Voice(self.config, self.state, journal=self.journal)
         self.news = NewsFilter(self.config)
-        self.ai = AIAdvisor(self.config, project_root=PROJECT_ROOT)
+        self.ai = AIAdvisor(self.config, project_root=root_dir)
         self.terminal = ExnessTerminal(self.config)
         self.strategy = build_strategy(self.config, cache_path=cache_path)
         self.strategy.rr_ratio = user_rr
-        self.risk_gate = RiskGate(self.config, project_root=PROJECT_ROOT)
+        self.risk_gate = RiskGate(self.config, project_root=root_dir)
         self.decision_ctrl = DecisionController(self.config, self.risk_gate, self.journal)
         self._last_spread: float | None = None
         self._last_ai_confidence: int | None = None
@@ -173,7 +176,7 @@ class Agent:
             ai_confidence_fn=lambda: self._last_ai_confidence,
         )
 
-        self._lock_path = PROJECT_ROOT / LOCK_FILE
+        self._lock_path = root_dir / LOCK_FILE
         self._worker_thread: threading.Thread | None = None
         self._shutdown_lock = threading.Lock()
         self._panel: RiskPanel | None = None
@@ -183,6 +186,11 @@ class Agent:
         self._open_pos_announced = False
         self._risk_lock_announced = False
         self._active_account_id: str = "default"
+        self._account_verified: bool = True
+        self._unknown_account_announced: bool = False
+        self._last_remembered_account_id: str = str(
+            load_user_settings(self._user_settings_path).get("last_account_id", "") or ""
+        )
         self._last_account_check_mono: float = 0.0
         self._last_reconcile_mono: float = 0.0
         self._last_caution_key: str = ""
@@ -234,7 +242,7 @@ class Agent:
                 higher_tfs[lbl] = {"close": round(b.close, 2), "color": b.color, "bars": len(bars)}
 
         active = getattr(self.engine, "active_trade", None)
-        open_trade_dict = None
+        open_trades_list: list[dict[str, Any]] = []
         if active is not None:
             pnl_pts = None
             if live_price is not None:
@@ -242,36 +250,66 @@ class Agent:
                     (float(live_price) - active.entry) if active.side == "buy" else (active.entry - float(live_price)),
                     2,
                 )
-            open_trade_dict = {
-                "side": active.side,
-                "entry": round(active.entry, 2),
-                "tp": round(active.tp, 2),
-                "sl": round(active.sl, 2),
-                "volume": active.volume,
-                "breakeven_on": active.breakeven_on,
-                "trailing_on": active.trailing_on,
-                "unrealized_points": pnl_pts,
-            }
-        elif self._last_positions:
-            p0 = self._last_positions[0]
-            raw_txt = str(p0.get("raw", ""))
-            low_txt = raw_txt.lower()
-            side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "open")
-            open_px = p0.get("open_price")
+            open_trades_list.append(
+                {
+                    "source": "agent",
+                    "side": active.side,
+                    "entry": round(active.entry, 2),
+                    "tp": round(active.tp, 2),
+                    "sl": round(active.sl, 2),
+                    "volume": active.volume,
+                    "breakeven_on": active.breakeven_on,
+                    "trailing_on": active.trailing_on,
+                    "unrealized_points": pnl_pts,
+                }
+            )
+        for m in getattr(self.engine, "manual_trades", []):
+            side_m = str(m.get("side", "open")).lower()
+            entry_m = m.get("entry")
             pnl_pts = None
-            if open_px is not None and live_price is not None and side_guess in ("buy", "sell"):
+            if entry_m is not None and live_price is not None and side_m in ("buy", "sell"):
                 pnl_pts = round(
-                    (float(live_price) - float(open_px)) if side_guess == "buy" else (float(open_px) - float(live_price)),
+                    (float(live_price) - float(entry_m)) if side_m == "buy" else (float(entry_m) - float(live_price)),
                     2,
                 )
-            open_trade_dict = {
-                "side": side_guess,
-                "entry": round(float(open_px), 2) if open_px is not None else None,
-                "has_tp": p0.get("has_tp"),
-                "has_sl": p0.get("has_sl"),
-                "unrealized_points": pnl_pts,
-                "raw": raw_txt[:120],
-            }
+            open_trades_list.append(
+                {
+                    "source": "manual",
+                    "side": side_m,
+                    "entry": round(float(entry_m), 2) if entry_m is not None else None,
+                    "tp": m.get("tp"),
+                    "sl": m.get("sl"),
+                    "volume": m.get("volume"),
+                    "unrealized_pnl": m.get("unrealized_pnl"),
+                    "unrealized_points": pnl_pts,
+                    "raw": str(m.get("raw", ""))[:120],
+                }
+            )
+        if not open_trades_list and self._last_positions:
+            for p_raw in self._last_positions:
+                raw_txt = str(p_raw.get("raw", ""))
+                low_txt = raw_txt.lower()
+                side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "open")
+                open_px = p_raw.get("open_price")
+                pnl_pts = None
+                if open_px is not None and live_price is not None and side_guess in ("buy", "sell"):
+                    pnl_pts = round(
+                        (float(live_price) - float(open_px)) if side_guess == "buy" else (float(open_px) - float(live_price)),
+                        2,
+                    )
+                open_trades_list.append(
+                    {
+                        "source": "manual",
+                        "side": side_guess,
+                        "entry": round(float(open_px), 2) if open_px is not None else None,
+                        "has_tp": p_raw.get("has_tp"),
+                        "has_sl": p_raw.get("has_sl"),
+                        "volume": p_raw.get("volume"),
+                        "unrealized_points": pnl_pts,
+                        "raw": raw_txt[:120],
+                    }
+                )
+        open_trade_dict = open_trades_list[0] if open_trades_list else None
 
         next_news = None
         try:
@@ -315,9 +353,11 @@ class Agent:
             "nearest_resistance_distance": nearest_res_dist,
             "next_news": next_news,
             "open_trade": open_trade_dict,
+            "open_trades": open_trades_list,
             "last_signal": self._last_signal_info,
-            "risk": self.risk_gate.status_snapshot(),
+            "risk": self.risk_gate.status_snapshot(rr_ratio=self.state.rr_ratio),
             "account_id": self._active_account_id,
+            "account_verified": self._account_verified,
             "learning_memory": self.learning_journal.summary_for_ai(),
             "last_setup_caution": self._last_setup_caution,
             "agent_status": self.state.status,
@@ -333,24 +373,38 @@ class Agent:
         try:
             raw_acc = acc_fn()
         except Exception:
-            return self._active_account_id
-        if not raw_acc:
-            return self._active_account_id
+            raw_acc = None
         norm = normalize_account_id(raw_acc)
-        if norm != "default" and (force or norm != self._active_account_id):
+        if not raw_acc or norm == "default":
+            self._account_verified = False
+            self._active_account_id = "UNKNOWN"
+            msg = "Account UNKNOWN - Exness account identify hone tak new trades paused"
+            self.state.set_status(msg, is_alert=True)
+            return "UNKNOWN"
+        self._account_verified = True
+        self._unknown_account_announced = False
+        if force or norm != self._active_account_id:
+            if norm != self._last_remembered_account_id:
+                self._last_remembered_account_id = norm
+                try:
+                    save_user_settings({"last_account_id": norm}, settings_path=self._user_settings_path)
+                except Exception:
+                    pass
             if norm != self._active_account_id:
                 self._active_account_id = norm
                 self.journal.set_account(norm)
                 self.risk_gate.switch_account(norm)
                 _, remembered, _ = self.learning_journal.switch_account(norm)
                 self.engine.active_trade = None
+                self.engine.manual_trades = []
+                self.engine._last_known_balance = None
                 self.journal.record("account_switched", account_id=norm, remembered_trades=remembered)
                 try:
                     self.engine.reconcile_positions(periodic=False)
                 except Exception as exc:
                     print(f"[Account switch reconcile warning] {exc}")
                 self._sync_risk_state()
-                msg = f"Account badal gaya hai - ab {norm} par kaam ho raha hai, is account ki {remembered} trades yaad hain."
+                msg = f"Account {norm} active hai - is account ki {remembered} trades yaad hain."
                 self.state.set_status(msg)
                 self.voice.say(msg)
         return self._active_account_id
@@ -361,7 +415,6 @@ class Agent:
             locked=bool(snap["locked"]),
             reason=str(snap["lock_reason"]),
             summary=str(snap["summary"]),
-            confirm_pending=bool(snap.get("post_lock_confirm_pending", False)),
         )
         return snap
 
@@ -388,65 +441,49 @@ class Agent:
         self._sync_risk_state()
         self.journal.record("risk_reset", equity=eq, balance=bal)
         strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
-        if self.risk_gate.post_lock_confirm_pending:
-            self.state.set_status(
-                "Risk lock reset - click Confirm or say 'haan' for first post-lock trade",
-                is_alert=False,
-            )
-        elif self.state.running:
+        if self.state.running:
             self.state.set_status(f"Risk reset - running {strat_name} (XAU/USD)", is_alert=False)
         else:
             self.state.set_status("Risk lock reset manually - Press START", is_alert=False)
         self.voice.say("Risk limit reset manually.")
 
-    def on_post_lock_confirm(self) -> None:
-        """Confirms the first post-lock trade (button Confirm or voice/chat 'haan')."""
-        self.risk_gate.confirm_post_lock_trade()
-        self._sync_risk_state()
-        self.journal.record("post_lock_confirmed", source="user")
-        strat_name = self.config.get("strategy", {}).get("name", "liquidity_trap")
-        if self.state.running:
-            self.state.set_status(f"Post-lock confirmed - running {strat_name} (XAU/USD)", is_alert=False)
-        else:
-            self.state.set_status("Post-lock trade confirmed - ready", is_alert=False)
-        self.voice.say("Post-lock trade confirmed.")
-
-    def _handle_panel_chat_send(self, text: str) -> Any:
-        clean = str(text or "").strip().lower()
-        if clean in {"haan", "han", "yes", "ok", "okay", "confirm", "allow", "ji", "jee"}:
-            if self.risk_gate.post_lock_confirm_pending:
-                self.on_post_lock_confirm()
-        fn = getattr(self.voice, "submit_typed_message", None)
-        if callable(fn):
-            return fn(text)
-        return False
-
     def on_risk_limits_save(self, updates: dict[str, Any]) -> None:
-        """Updates configurable risk limits & custom TP/SL ratio live and persists them."""
+        """Updates configurable risk limits & custom TP/SL ratio live and persists them cleanly to disk."""
         clean_updates = dict(updates)
+        new_ratio: float | None = None
         if "rr_ratio" in clean_updates:
-            ratio = float(clean_updates.pop("rr_ratio"))
-            if ratio < 1.0 or ratio > 10.0:
+            new_ratio = float(clean_updates.pop("rr_ratio"))
+            if new_ratio < 1.0 or new_ratio > 10.0:
                 raise ValueError("rr_ratio must be between 1.0 and 10.0")
-            self.config.setdefault("trading", {})["rr_ratio"] = ratio
-            self.config.setdefault("strategy", {})["rr_ratio"] = ratio
-            self.strategy.rr_ratio = ratio
-            self.state.set_rr_ratio(ratio)
-            set_user_rr_ratio(ratio, settings_path=self._user_settings_path)
+
+        # Persist to config.yaml FIRST without swallowing failures
+        try:
+            save_risk_settings(self._config_path, updates)
+        except Exception as exc:
+            self.state.set_status(f"Save Limits failed: {exc}", is_alert=True)
+            raise
+
+        if new_ratio is not None:
+            self.config.setdefault("trading", {})["rr_ratio"] = new_ratio
+            self.config.setdefault("strategy", {})["rr_ratio"] = new_ratio
+            self.strategy.rr_ratio = new_ratio
+            self.state.set_rr_ratio(new_ratio)
+            set_user_rr_ratio(new_ratio, settings_path=self._user_settings_path)
 
         rc = self.config.setdefault("risk", {})
+        rc.pop("daily_loss_limit_pct", None)
         for k, v in clean_updates.items():
             if k == "consecutive_losses" and isinstance(v, dict):
-                rc.setdefault("consecutive_losses", {}).update(v)
+                cl_dst = rc.setdefault("consecutive_losses", {})
+                if isinstance(cl_dst, dict):
+                    for dead_k in ("lock_duration", "cooldown_minutes", "lock_reset_mode", "post_lock_mode", "post_lock_first_trade_lot"):
+                        cl_dst.pop(dead_k, None)
+                    cl_dst.update(v)
             else:
                 rc[k] = v
 
         self.risk_gate.update_limits(**clean_updates)
         self._sync_risk_state()
-        try:
-            save_risk_settings(self._config_path, updates)
-        except Exception as exc:
-            print(f"[Config warning] Could not save risk settings: {exc}")
         self.journal.record("risk_config_updated", **{k: v for k, v in updates.items()})
 
     def on_start(self) -> None:
@@ -538,16 +575,17 @@ class Agent:
             on_kill=self.on_kill,
             news_filter=self.news,
             auto_start=auto_start,
-            on_chat_send=self._handle_panel_chat_send,
+            on_chat_send=getattr(self.voice, "submit_typed_message", None),
             on_mic_change=getattr(self.voice, "set_mic_enabled", None),
             on_voice_toggle=getattr(self.voice, "set_voice_enabled", None),
+            on_advisor_voice_toggle=getattr(self.voice, "set_advisor_voice_enabled", None),
             on_ptt_start=getattr(self.voice, "start_push_to_talk", None),
             on_ptt_stop=getattr(self.voice, "stop_push_to_talk", None),
             get_chat_history=getattr(self.voice, "get_chat_history", None),
             user_settings_path=self._user_settings_path,
+            config_path=self._config_path,
             on_risk_reset=self.on_risk_reset,
             on_risk_limits_save=self.on_risk_limits_save,
-            on_post_lock_confirm=self.on_post_lock_confirm,
         )
         self._panel = panel
         if hasattr(self.voice, "add_chat_listener"):
@@ -775,13 +813,24 @@ class Agent:
                     self._sleep_poll(poll_s)
                     continue
 
+                if not self._account_verified:
+                    msg = "Account UNKNOWN - Exness account identify hone tak new trades paused"
+                    self.state.set_status(msg, is_alert=True)
+                    if not self._unknown_account_announced:
+                        self.decision_ctrl._log_decision("WAIT", "missing_data", msg)
+                        self.voice.say("Exness account number detect nahi hua, is liye trading ruki hai.")
+                        self._unknown_account_announced = True
+                    self._sleep_poll(poll_s)
+                    continue
+
                 if (now_mono - self._last_reconcile_mono) >= reconcile_iv:
                     self._last_reconcile_mono = now_mono
-                    if self.engine.active_trade is not None or self.learning_journal.open_entries():
+                    if self.engine.active_trade is not None or self.engine.manual_trades or self.learning_journal.open_entries():
                         self.engine.reconcile_positions(periodic=True, last_price=mid_price)
 
                 self._last_positions = list(positions or [])
                 bal, eq = self._safe_terminal_account()
+                self.engine.sync_live_positions(self._last_positions, balance=bal, live_price=mid_price)
                 snap = self.risk_gate.update_account(
                     balance=bal,
                     equity=eq,
@@ -790,6 +839,20 @@ class Agent:
                     live_price=mid_price,
                 )
                 self._sync_risk_state()
+
+                if snap.get("daily_loss_unset"):
+                    msg = "Set Daily Loss Limit ($) in Risk dialog before trading"
+                    self.state.set_status(msg, is_alert=True)
+                    self.decision_ctrl._log_decision("VETO", "daily_loss_unset", msg)
+                    self._sleep_poll(poll_s)
+                    continue
+
+                if snap.get("balance_unknown"):
+                    msg = "Balance unknown — trading paused"
+                    self.state.set_status(msg, is_alert=True)
+                    self.decision_ctrl._log_decision("VETO", "balance_unknown", msg)
+                    self._sleep_poll(poll_s)
+                    continue
 
                 if positions:
                     missing_tp_sl = any(
@@ -920,6 +983,7 @@ class Agent:
                     active_trade=self.engine.active_trade,
                     require_spread=is_exness_live,
                     require_balance=is_exness_live,
+                    account_verified=self._account_verified,
                 )
 
                 if not outcome.approved or outcome.signal is None:
@@ -931,12 +995,6 @@ class Agent:
                             price=mid_price,
                         )
                         self.state.set_status("Qamar AI offline hai — trade ruka hai", is_alert=True)
-                    elif outcome.reason_code == "post_lock_confirmation":
-                        self._sync_risk_state()
-                        self.state.set_status(
-                            "Post-lock trade waiting confirmation (Confirm button or 'haan')",
-                            is_alert=False,
-                        )
                     elif outcome.reason_code == "invalid_ai_json":
                         self.journal.record(
                             "ai_veto",
@@ -1036,10 +1094,15 @@ class Agent:
                         break
                     self.engine.on_trade_closed(result)
                     self._sync_risk_state()
-                    self.state.set_status(
-                        f"Trade closed ({result}) - re-analyzing market in {int(cooldown_s)}s"
-                    )
-                    self._sleep_poll(cooldown_s, collect_candles=True, poll_step=poll_s)
+                    res_l = str(result or "").lower()
+                    is_loss_close = any(tok in res_l for tok in ("sl", "loss", "stagnation"))
+                    if is_loss_close or cooldown_s <= 0:
+                        self.state.set_status(f"Trade closed ({result}) - ready immediately (no loss cooldown)")
+                    else:
+                        self.state.set_status(
+                            f"Trade closed ({result}) - re-analyzing market in {int(cooldown_s)}s"
+                        )
+                        self._sleep_poll(cooldown_s, collect_candles=True, poll_step=poll_s)
                 else:
                     self._sleep_poll(poll_s)
             except (TerminalError, ControlNotFoundError) as exc:

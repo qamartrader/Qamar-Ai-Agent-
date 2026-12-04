@@ -60,14 +60,20 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
     trail_trig = _pct_tokens(float(trading.get("trailing_trigger_pct", 0.50)))
     trail_lock = _pct_tokens(float(trading.get("trailing_lock_pct", 0.30)))
     be_trig = _pct_tokens(float(trading.get("breakeven_trigger_pct", 0.50)))
-    # 3) Risk gate, custom consecutive losses & lots
-    dl_pct = float(risk.get("daily_loss_limit_pct", 3.0))
+    # 3) Risk gate, consecutive losses & lots (USD daily loss limit; no cooldown or post-lock small lot)
+    dl_usd_raw = risk.get("daily_loss_limit_usd", 14.01)
+    dl_usd = float(dl_usd_raw) if dl_usd_raw is not None else None
     dd_pct = float(risk.get("equity_drawdown_lock_pct", 5.0))
     cl_cfg = risk.get("consecutive_losses", {}) if isinstance(risk.get("consecutive_losses"), dict) else {}
     max_cl = int(cl_cfg.get("max_losses", risk.get("max_consecutive_losses", 3)))
-    dl_tokens = (f"{dl_pct:.1f}%", f"{int(round(dl_pct))}%")
+    dl_tokens = (f"${dl_usd:.2f}", f"${dl_usd:g}", f"{dl_usd:.2f}") if dl_usd is not None else ()
     dd_tokens = (f"{dd_pct:.1f}%", f"{int(round(dd_pct))}%")
     ai_fail_open = bool(ai_cfg.get("fail_open", False))
+    if risk.get("daily_loss_limit_pct") is not None:
+        errors.append("config.yaml: legacy dead key 'daily_loss_limit_pct' must be removed")
+    for legacy_key in ("cooldown_minutes", "lock_duration", "lock_reset_mode", "post_lock_mode", "post_lock_first_trade_lot"):
+        if legacy_key in cl_cfg:
+            errors.append(f"config.yaml: removed consecutive_losses key '{legacy_key}' must stay deleted")
     # 4) News window + fail_closed
     mb = str(int(nf.get("minutes_before", 15)))
     ma = str(int(nf.get("minutes_after", 30)))
@@ -77,6 +83,7 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
     # 5) Voice
     tts_voice = str(tts.get("voice", "ur-PK-AsadNeural"))
     mic_def = str(voice.get("mic_default", "off")).lower()
+    adv_voice = bool(voice.get("advisor_voice_enabled", True))
 
     for doc_name, txt in docs.items():
         low = txt.lower()
@@ -105,11 +112,16 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
         if not _contains_any(txt, be_trig):
             errors.append(f"{doc_name}: missing pre-strict breakeven note ({be_trig[0]})")
 
-        if dl_pct > 0:
+        if dl_usd is not None and dl_usd > 0:
             if not _contains_any(txt, dl_tokens):
-                errors.append(f"{doc_name}: missing daily_loss_limit_pct ({dl_tokens[0]})")
+                errors.append(f"{doc_name}: missing daily_loss_limit_usd ({dl_tokens[0]})")
             if re.search(r"daily\s+loss\s+limit[^.\n]{0,40}nahi\s+lagana", low):
-                errors.append(f"{doc_name}: stale claim 'Daily loss limit: Nahi lagana' contradicts config.yaml ({dl_pct}%)")
+                errors.append(f"{doc_name}: stale claim 'Daily loss limit: Nahi lagana' contradicts config.yaml (${dl_usd:.2f})")
+            if "daily_loss_limit_pct" in low:
+                errors.append(f"{doc_name}: stale key 'daily_loss_limit_pct' must be replaced with USD daily_loss_limit_usd")
+        for stale_tok in ("cooldown_minutes", "post_lock_first_trade_lot", "post_lock_mode", "lock_duration", "lock_reset_mode"):
+            if stale_tok in low:
+                errors.append(f"{doc_name}: stale removed setting '{stale_tok}' still mentioned")
 
         if dd_pct > 0 and not _contains_any(txt, dd_tokens):
             errors.append(f"{doc_name}: missing equity_drawdown_lock_pct ({dd_tokens[0]})")
@@ -125,6 +137,9 @@ def check_docs_vs_config(project_root: Path = PROJECT_ROOT) -> list[str]:
 
         if mic_def == "off" and "off" not in low:
             errors.append(f"{doc_name}: missing mic_default 'off'")
+
+        if adv_voice and "advisor voice" not in low and "advisor_voice_enabled" not in low:
+            errors.append(f"{doc_name}: missing Advisor Voice speaker toggle documentation")
 
         if max_spread not in txt and doc_name == "DESIGN.md":
             errors.append(f"{doc_name}: missing max_spread '{max_spread}'")

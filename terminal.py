@@ -657,6 +657,76 @@ class ExnessTerminal:
             return None
         return None
 
+    def _parse_portfolio_row(self, row: Locator) -> dict[str, Any] | None:
+        """Extracts side, entry, volume, P/L, TP, SL, and row ID from an Exness portfolio row."""
+        row_text = self._read_row_text(row)
+        if self.symbol_key not in row_text.upper():
+            return None
+        pos_id = ""
+        try:
+            pos_id = str(row.get_attribute("data-test") or "").strip()
+        except Exception:
+            pos_id = ""
+        nums = _parse_all_numbers(row_text)
+        open_price = None
+        close_price = None
+        try:
+            op_cell = row.locator("[data-test='openPrice']")
+            if op_cell.count() > 0:
+                open_price = _parse_number(self._read_row_text(op_cell.first))
+            cp_cell = row.locator("[data-test='closePrice']")
+            if cp_cell.count() > 0:
+                close_price = _parse_number(self._read_row_text(cp_cell.first))
+        except Exception:
+            pass
+        if open_price is not None:
+            nums = [open_price] + [n for n in nums if n != open_price]
+        has_tp = False
+        has_sl = False
+        tp_price = None
+        sl_price = None
+        volume_val = None
+        pnl_val = None
+        low_txt = row_text.lower()
+        side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "")
+        try:
+            tp_cell = row.locator("[data-test='tp']")
+            sl_cell = row.locator("[data-test='sl']")
+            vol_cell = row.locator("[data-test='volume']")
+            pnl_cell = row.locator("[data-test='pnl'], [data-test='profit']")
+            if tp_cell.count() > 0:
+                tp_price = _parse_number(self._read_row_text(tp_cell.first))
+                has_tp = tp_price is not None
+            if sl_cell.count() > 0:
+                sl_price = _parse_number(self._read_row_text(sl_cell.first))
+                has_sl = sl_price is not None
+            if vol_cell.count() > 0:
+                volume_val = _parse_number(self._read_row_text(vol_cell.first))
+            if pnl_cell.count() > 0:
+                pnl_val = _parse_number(self._read_row_text(pnl_cell.first))
+        except Exception:
+            pass
+        if volume_val is None:
+            for n in nums:
+                if 0.005 <= float(n) <= 50.0:
+                    volume_val = float(n)
+                    break
+        return {
+            "id": pos_id or None,
+            "raw": _strip_bidi(row_text).strip(),
+            "numbers": nums,
+            "side": side_guess,
+            "open_price": open_price,
+            "close_price": close_price,
+            "volume": volume_val,
+            "unrealized_pnl": pnl_val,
+            "realized_pnl": pnl_val,
+            "has_tp": has_tp,
+            "has_sl": has_sl,
+            "tp_price": tp_price,
+            "sl_price": sl_price,
+        }
+
     def get_open_positions(self) -> list[dict[str, Any]]:
         """Exness Open panel aur standard table rows mein se XAU open positions parhta hai."""
         page = self._require_page()
@@ -670,64 +740,9 @@ class ExnessTerminal:
                 exness_rows = page.locator(selector)
                 ex_count = exness_rows.count()
                 for idx in range(ex_count):
-                    row = exness_rows.nth(idx)
-                    row_text = self._read_row_text(row)
-                    if self.symbol_key not in row_text.upper():
-                        continue
-                    nums = _parse_all_numbers(row_text)
-                    open_price = None
-                    try:
-                        op_cell = row.locator("[data-test='openPrice']")
-                        if op_cell.count() > 0:
-                            open_price = _parse_number(self._read_row_text(op_cell.first))
-                    except Exception:
-                        pass
-                    if open_price is not None:
-                        nums = [open_price] + [n for n in nums if n != open_price]
-                    has_tp = False
-                    has_sl = False
-                    tp_price = None
-                    sl_price = None
-                    volume_val = None
-                    pnl_val = None
-                    low_txt = row_text.lower()
-                    side_guess = "sell" if "sell" in low_txt else ("buy" if "buy" in low_txt else "")
-                    try:
-                        tp_cell = row.locator("[data-test='tp']")
-                        sl_cell = row.locator("[data-test='sl']")
-                        vol_cell = row.locator("[data-test='volume']")
-                        pnl_cell = row.locator("[data-test='pnl'], [data-test='profit']")
-                        if tp_cell.count() > 0:
-                            tp_price = _parse_number(self._read_row_text(tp_cell.first))
-                            has_tp = tp_price is not None
-                        if sl_cell.count() > 0:
-                            sl_price = _parse_number(self._read_row_text(sl_cell.first))
-                            has_sl = sl_price is not None
-                        if vol_cell.count() > 0:
-                            volume_val = _parse_number(self._read_row_text(vol_cell.first))
-                        if pnl_cell.count() > 0:
-                            pnl_val = _parse_number(self._read_row_text(pnl_cell.first))
-                    except Exception:
-                        pass
-                    if volume_val is None:
-                        for n in nums:
-                            if 0.005 <= float(n) <= 50.0:
-                                volume_val = float(n)
-                                break
-                    positions.append(
-                        {
-                            "raw": _strip_bidi(row_text).strip(),
-                            "numbers": nums,
-                            "side": side_guess,
-                            "open_price": open_price,
-                            "volume": volume_val,
-                            "unrealized_pnl": pnl_val,
-                            "has_tp": has_tp,
-                            "has_sl": has_sl,
-                            "tp_price": tp_price,
-                            "sl_price": sl_price,
-                        }
-                    )
+                    parsed = self._parse_portfolio_row(exness_rows.nth(idx))
+                    if parsed is not None:
+                        positions.append(parsed)
                 if positions:
                     self.last_positions_readable = True
                     self.last_positions_error = None
@@ -759,9 +774,9 @@ class ExnessTerminal:
                                 }
                             ]
                         for r_idx in range(retry_rows.count()):
-                            r_txt = self._read_row_text(retry_rows.nth(r_idx))
-                            if self.symbol_key in r_txt.upper():
-                                positions.append({"raw": _strip_bidi(r_txt).strip(), "numbers": _parse_all_numbers(r_txt)})
+                            parsed = self._parse_portfolio_row(retry_rows.nth(r_idx))
+                            if parsed is not None:
+                                positions.append(parsed)
                         if positions:
                             self.last_positions_readable = True
                             self.last_positions_error = None
@@ -774,10 +789,19 @@ class ExnessTerminal:
             for idx in range(count):
                 row_text = rows.nth(idx).inner_text(timeout=1500)
                 if self.symbol_key in row_text.upper():
+                    clean_raw = _strip_bidi(row_text).strip()
+                    nums = _parse_all_numbers(row_text)
+                    low_t = clean_raw.lower()
+                    side_g = "sell" if "sell" in low_t else ("buy" if "buy" in low_t else "")
+                    vol_g = next((float(n) for n in nums if 0.005 <= float(n) <= 50.0), None)
+                    op_g = next((float(n) for n in nums if 1000.0 <= float(n) <= 10000.0), None)
                     positions.append(
                         {
-                            "raw": _strip_bidi(row_text).strip(),
-                            "numbers": _parse_all_numbers(row_text),
+                            "raw": clean_raw,
+                            "numbers": nums,
+                            "side": side_g,
+                            "open_price": op_g,
+                            "volume": vol_g,
                         }
                     )
             no_orders_any = page.locator("[data-test='portfolio_no_orders'], [id$='-panel-open'], table")
@@ -794,6 +818,35 @@ class ExnessTerminal:
             self._log_page_change("panel_unreadable", f"Open positions read failed: {exc}")
             return []
         return positions
+
+    def get_closed_positions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Reads recently closed XAU/USD orders (realized P/L) from Exness Closed tab safely."""
+        page = self._page
+        if page is None or page.is_closed():
+            return []
+        closed: list[dict[str, Any]] = []
+        try:
+            closed_tab = page.locator("[data-test='portfolio_tabs_closed']")
+            if closed_tab.count() == 0:
+                return []
+            closed_tab.first.click(timeout=LOCATE_TIMEOUT_MS)
+            time.sleep(0.35)
+            rows = page.locator(
+                "[id$='-panel-closed'] [data-test^='portfolio_list_row_']:not([data-test='portfolio_list_row_header'])"
+            )
+            cnt = min(int(limit), rows.count())
+            for idx in range(cnt):
+                parsed = self._parse_portfolio_row(rows.nth(idx))
+                if parsed is not None:
+                    closed.append(parsed)
+        except Exception:
+            pass
+        finally:
+            try:
+                self._ensure_open_tab_visible(page)
+            except Exception:
+                pass
+        return closed
 
     def get_open_positions_status(self) -> dict[str, Any]:
         """Returns {'readable': bool, 'positions': list, 'error': str | None} cleanly."""

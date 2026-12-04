@@ -126,6 +126,8 @@ class TradeEngine:
         self._entry_baseline_count: int = 0
         self.broker_unverified_halt: bool = False
         self.active_trade: Trade | None = None
+        self.manual_trades: list[dict[str, Any]] = []
+        self._last_known_balance: float | None = None
 
     def _fail(
         self,
@@ -226,7 +228,6 @@ class TradeEngine:
                 locked=bool(snap["locked"]),
                 reason=str(snap["lock_reason"]),
                 summary=str(snap["summary"]),
-                confirm_pending=bool(snap.get("post_lock_confirm_pending", False)),
             )
         except Exception:
             pass
@@ -374,15 +375,6 @@ class TradeEngine:
 
             lots = self.state.current_lots()
             if self.risk_gate is not None:
-                resolved_lots = float(self.risk_gate.resolve_order_lots(lots))
-                if abs(resolved_lots - float(lots)) > 1e-6:
-                    self.journal.record(
-                        "post_lock_lot",
-                        requested_lots=lots,
-                        lots=resolved_lots,
-                        side=side,
-                    )
-                    lots = resolved_lots
                 bal = self.terminal.get_balance()
                 eq = self.terminal.get_equity() if hasattr(self.terminal, "get_equity") else None
                 verdict = self.risk_gate.evaluate_entry(
@@ -401,7 +393,7 @@ class TradeEngine:
                         side=side,
                         volume=lots,
                     )
-                    if self.risk_gate.is_locked:
+                    if self.risk_gate.is_locked or verdict.reason_code in ("balance_unknown", "daily_loss_unset"):
                         self.state.set_status(verdict.message, is_alert=True)
                     return None
 
@@ -563,7 +555,6 @@ class TradeEngine:
             self.active_trade = trade
             verified = self._verify_opened_trade_in_panel(trade, self._last_entry_positions)
             if self.risk_gate is not None:
-                self.risk_gate.consume_post_lock_small_lot()
                 self._sync_risk_state_to_panel()
             lot_str = format_lot(lots)
             self.voice.say(f"{side} trade opened, {lot_str} lot. TP and SL attached.")
@@ -580,9 +571,7 @@ class TradeEngine:
             )
             if not self.state.is_alert:
                 self.state.set_status(f"Trade open: {side.upper()} {lot_str} @ {entry:.2f}")
-            self.state.set_trade_info(
-                f"{side.upper()} {lot_str} | Entry {entry:.2f} | TP {target_tp:.2f} | SL {target_sl:.2f}"
-            )
+            self.state.set_trade_info(self._format_positions_banner())
             return trade
 
     def _sleep_interruptible(self, seconds: float) -> None:
@@ -662,7 +651,7 @@ class TradeEngine:
             close_price=price,
             pnl_usd=pnl_usd,
         )
-        self.state.set_trade_info("No open trade")
+        self.state.set_trade_info(self._format_positions_banner())
         if status == "closed-tp":
             self.voice.say("Trade closed in profit. Take Profit hit.")
         elif status == "closed-sl":
@@ -807,12 +796,213 @@ class TradeEngine:
                 current_positions=current_positions,
             )
 
-    def reconcile_positions(self, *, periodic: bool = False, last_price: float | None = None) -> Trade | None:
+    def _parse_pos_row(self, pos: dict[str, Any], *, fallback_side: str = "buy") -> dict[str, Any] | None:
+        raw_side = str(pos.get("side") or "").strip().lower()
+        side = raw_side if raw_side in ("buy", "sell") else fallback_side
+        entry: float | None = None
+        if pos.get("open_price") is not None:
+            try:
+                val = float(pos["open_price"])
+                if GOLD_MIN_PRICE <= val <= GOLD_MAX_PRICE:
+                    entry = val
+            except (TypeError, ValueError):
+                pass
+        if entry is None:
+            for num in pos.get("numbers", []):
+                try:
+                    val = float(num)
+                    if GOLD_MIN_PRICE <= val <= GOLD_MAX_PRICE:
+                        entry = val
+                        break
+                except (TypeError, ValueError):
+                    pass
+        if entry is None:
+            return None
+        vol_val = pos.get("volume")
+        if vol_val is not None:
+            try:
+                vol = float(vol_val)
+            except (TypeError, ValueError):
+                vol = float(self.state.current_lots())
+        else:
+            vol = float(self.state.current_lots())
+        tp_val = pos.get("tp_price")
+        sl_val = pos.get("sl_price")
+        upnl_val = pos.get("unrealized_pnl") if pos.get("unrealized_pnl") is not None else pos.get("pnl")
+        return {
+            "id": pos.get("id"),
+            "side": side,
+            "entry": round(float(entry), 2),
+            "volume": round(float(vol), 4),
+            "tp": round(float(tp_val), 2) if tp_val is not None else None,
+            "sl": round(float(sl_val), 2) if sl_val is not None else None,
+            "unrealized_pnl": round(float(upnl_val), 2) if upnl_val is not None else None,
+            "raw": str(pos.get("raw", "")),
+        }
+
+    @staticmethod
+    def _matches_trade_sig(
+        row: dict[str, Any],
+        *,
+        side: str,
+        entry: float,
+        volume: float,
+        row_id: str | None = None,
+    ) -> bool:
+        if row_id and row.get("id") and str(row["id"]) == str(row_id):
+            return True
+        if row.get("side") and side and str(row["side"]).lower() != str(side).lower():
+            return False
+        if abs(float(row["entry"]) - float(entry)) > 3.00:
+            return False
+        vol_tol = 0.002 if float(volume) < 0.01 else 0.005
+        return abs(float(row["volume"]) - float(volume)) <= vol_tol
+
+    def _format_positions_banner(self) -> str:
+        parts: list[str] = []
+        if self.active_trade is not None:
+            t = self.active_trade
+            if not self.manual_trades:
+                return (
+                    f"{t.side.upper()} {format_lot(t.volume)} | "
+                    f"Entry {t.entry:.2f} | TP {t.tp:.2f} | SL {t.sl:.2f}"
+                )
+            parts.append(
+                f"[A] {t.side.upper()} {format_lot(t.volume)}@{t.entry:.2f} TP{t.tp:.2f} SL{t.sl:.2f}"
+            )
+        for idx, m in enumerate(self.manual_trades):
+            tp_s = f"{m['tp']:.2f}" if m.get("tp") is not None else "-"
+            sl_s = f"{m['sl']:.2f}" if m.get("sl") is not None else "-"
+            if len(self.manual_trades) == 1 and self.active_trade is None:
+                return (
+                    f"Manual {m['side'].upper()} {format_lot(m['volume'])} | "
+                    f"Entry {m['entry']:.2f} | TP {tp_s} | SL {sl_s}"
+                )
+            parts.append(
+                f"[M{idx + 1}] {m['side'].upper()} {format_lot(m['volume'])}@{m['entry']:.2f} TP{tp_s} SL{sl_s}"
+            )
+        if not parts:
+            return "No open trade"
+        return f"{len(parts)} Open: " + " | ".join(parts)
+
+    def _read_broker_realized_pnl_for_manual(
+        self,
+        closed_manual: dict[str, Any],
+        *,
+        closed_rows: list[dict[str, Any]],
+        current_balance: float | None,
+        prev_balance: float | None,
+        single_close: bool,
+    ) -> tuple[float | None, float | None]:
+        """Reads closed manual trade realized P/L from broker history/balance (NEVER guessed from price)."""
+        for cr in closed_rows:
+            parsed_c = self._parse_pos_row(cr, fallback_side=str(closed_manual.get("side", "buy")))
+            if parsed_c is None:
+                continue
+            if self._matches_trade_sig(
+                parsed_c,
+                side=str(closed_manual["side"]),
+                entry=float(closed_manual["entry"]),
+                volume=float(closed_manual["volume"]),
+                row_id=closed_manual.get("id"),
+            ):
+                rpnl = cr.get("realized_pnl")
+                if rpnl is None:
+                    rpnl = cr.get("unrealized_pnl")
+                cpx = cr.get("close_price")
+                if rpnl is not None:
+                    return round(float(rpnl), 2), (round(float(cpx), 2) if cpx is not None else None)
+        if single_close and current_balance is not None and prev_balance is not None:
+            delta = round(float(current_balance) - float(prev_balance), 2)
+            if abs(delta) > 1e-6:
+                return delta, None
+        return None, None
+
+    def open_positions_summary(self, live_price: float | None = None) -> dict[str, Any]:
+        """Returns consolidated agent + manual open positions summary (exposures, floating PnL, banner)."""
+        trades_list: list[dict[str, Any]] = []
+        total_lots = 0.0
+        floating = 0.0
+        if self.active_trade is not None:
+            t = self.active_trade
+            total_lots += float(t.volume)
+            pts = None
+            if live_price is not None:
+                pts = round((float(live_price) - t.entry) if t.side == "buy" else (t.entry - float(live_price)), 2)
+                floating += round(pts * float(t.volume) * 100.0, 2)
+            trades_list.append(
+                {
+                    "source": "agent",
+                    "side": t.side,
+                    "entry": round(t.entry, 2),
+                    "tp": round(t.tp, 2),
+                    "sl": round(t.sl, 2),
+                    "volume": t.volume,
+                    "unrealized_points": pts,
+                }
+            )
+        for m in self.manual_trades:
+            vol = float(m.get("volume", 0.0) or 0.0)
+            total_lots += vol
+            if m.get("unrealized_pnl") is not None:
+                floating += float(m["unrealized_pnl"])
+            trades_list.append(
+                {
+                    "id": m.get("id"),
+                    "source": "manual",
+                    "side": m.get("side"),
+                    "entry": m.get("entry"),
+                    "tp": m.get("tp"),
+                    "sl": m.get("sl"),
+                    "volume": vol,
+                    "unrealized_pnl": m.get("unrealized_pnl"),
+                }
+            )
+        return {
+            "open_positions_count": len(trades_list),
+            "open_exposure_lots": round(total_lots, 4),
+            "floating_pnl": round(floating, 2),
+            "banner": self._format_positions_banner(),
+            "open_trades": trades_list,
+        }
+
+    def sync_live_positions(
+        self,
+        positions: list[dict[str, Any]],
+        *,
+        balance: float | None = None,
+        live_price: float | None = None,
+    ) -> dict[str, Any]:
+        """Continuously adopts user manual trades and catches manual closes on broker panel."""
+        self.reconcile_positions(
+            periodic=True,
+            last_price=live_price,
+            pre_fetched_positions=list(positions or []),
+            balance=balance,
+        )
+        return self.open_positions_summary(live_price=live_price)
+
+    def reconcile_positions(
+        self,
+        *,
+        periodic: bool = False,
+        last_price: float | None = None,
+        pre_fetched_positions: list[dict[str, Any]] | None = None,
+        balance: float | None = None,
+    ) -> Trade | None:
         """
-        Reconciles local active_trade & learning_journal against Exness open positions.
-        If panel cannot be read, records 'unknown' instead of guessing 'closed' or 'profit'.
+        Reconciles ALL open Exness positions:
+        - Resumes/syncs agent trade (`active_trade` / open `agent` learning entry)
+        - Adopts every other open row as user's manual trade (veto-only: never modifies manual TP/SL)
+        - Updates panel banner, risk exposure, and broker-verified closed manual trade P/L.
         """
-        readable, positions, err = self._fetch_positions_status()
+        if pre_fetched_positions is None:
+            readable, positions, err = self._fetch_positions_status()
+        else:
+            readable = bool(getattr(self.terminal, "last_positions_readable", True))
+            err = getattr(self.terminal, "last_positions_error", None)
+            positions = list(pre_fetched_positions)
+
         if not readable:
             msg = f"Exness panel unreadable ({err or 'DOM missing'}) - trade status UNKNOWN"
             if self.active_trade is not None and self.learning_journal is not None and self.active_trade.learning_id:
@@ -820,7 +1010,7 @@ class TradeEngine:
                     self.active_trade.learning_id, verified=None, note=msg, status="unknown"
                 )
             elif self.learning_journal is not None:
-                for entry in self.learning_journal.open_entries():
+                for entry in self.learning_journal.open_entries(source="agent"):
                     self.learning_journal.record_close(
                         entry["trade_id"],
                         exit_price=None,
@@ -833,120 +1023,261 @@ class TradeEngine:
             self.state.set_status("Exness panel unreadable - trade status UNKNOWN", is_alert=True)
             return self.active_trade
 
-        if not positions:
-            if self.active_trade is not None:
+        cur_bal = balance if balance is not None else self.terminal.get_balance()
+        prev_bal = self._last_known_balance
+        if cur_bal is not None:
+            self._last_known_balance = float(cur_bal)
+
+        parsed_rows: list[dict[str, Any]] = []
+        for raw_pos in positions:
+            fb_side = self.active_trade.side if self.active_trade is not None else "buy"
+            pr = self._parse_pos_row(raw_pos, fallback_side=fb_side)
+            if pr is not None:
+                parsed_rows.append(pr)
+
+        matched_indices: set[int] = set()
+
+        # 1) Sync existing in-memory agent active_trade
+        if self.active_trade is not None:
+            agent_idx: int | None = None
+            for idx, r in enumerate(parsed_rows):
+                if self._matches_trade_sig(
+                    r,
+                    side=self.active_trade.side,
+                    entry=self.active_trade.entry,
+                    volume=self.active_trade.volume,
+                ):
+                    agent_idx = idx
+                    break
+            if agent_idx is not None:
+                matched_indices.add(agent_idx)
+                pos_r = parsed_rows[agent_idx]
+                if pos_r["tp"] is not None:
+                    self.active_trade.tp = round(float(pos_r["tp"]), 2)
+                if pos_r["sl"] is not None:
+                    self.active_trade.sl = round(float(pos_r["sl"]), 2)
+                self.journal.record(
+                    "reconcile",
+                    action="synced",
+                    side=self.active_trade.side,
+                    entry=self.active_trade.entry,
+                    tp=self.active_trade.tp,
+                    sl=self.active_trade.sl,
+                )
+            else:
                 last_p = last_price if last_price is not None else self.terminal.get_mid_price()
                 status, reason = self._classify_live_close(self.active_trade, last_p)
                 self._close(self.active_trade, status, f"{reason} (reconciled)", last_p)
                 self.journal.record("reconcile", action="cleared_closed", status=status, periodic=periodic)
-            elif self.learning_journal is not None:
-                stale_open = self.learning_journal.open_entries()
-                if stale_open:
+
+        # 2) At startup / reconnect, resume open agent trade persisted in learning_journal (if active_trade is None)
+        elif self.learning_journal is not None:
+            open_agent_recs = self.learning_journal.open_entries(source="agent")
+            resumed = False
+            for rec in open_agent_recs:
+                ep = float(rec.get("entry_price", 0.0) or 0.0)
+                vol = float(rec.get("lot_size", 0.01) or 0.01)
+                side_r = str(rec.get("side", "buy")).lower()
+                found_idx: int | None = None
+                for idx, r in enumerate(parsed_rows):
+                    if idx in matched_indices:
+                        continue
+                    if self._matches_trade_sig(r, side=side_r, entry=ep, volume=vol):
+                        found_idx = idx
+                        break
+                if found_idx is not None and not resumed:
+                    matched_indices.add(found_idx)
+                    pr = parsed_rows[found_idx]
+                    def_tp, def_sl = compute_tp_sl(pr["side"], float(pr["entry"]), self.tp_distance, self.sl_distance)
+                    target_tp = round(float(pr["tp"]), 2) if pr["tp"] is not None else round(float(rec.get("tp") or def_tp), 2)
+                    target_sl = round(float(pr["sl"]), 2) if pr["sl"] is not None else round(float(rec.get("sl") or def_sl), 2)
+                    st = "open"
+                    if pr["tp"] is None or pr["sl"] is None:
+                        try:
+                            self.terminal.set_tp_sl(target_tp, target_sl)
+                        except (TerminalError, ControlNotFoundError):
+                            st = "unprotected"
+                            self.state.set_status("DANGER: Reconciled trade missing TP/SL!", is_alert=True)
+                            self.voice.say("Danger! Reconciled open trade is missing stop loss or take profit.")
+                    recovered = Trade(
+                        side=pr["side"],
+                        entry=pr["entry"],
+                        tp=target_tp,
+                        sl=target_sl,
+                        volume=pr["volume"],
+                        opened_at=str(rec.get("entry_time") or datetime.now().isoformat(timespec="seconds")),
+                        status=st,
+                        learning_id=str(rec.get("trade_id", "")),
+                    )
+                    self.active_trade = recovered
+                    resumed = True
+                    self.journal.record(
+                        "reconcile",
+                        action="recovered",
+                        side=recovered.side,
+                        entry=recovered.entry,
+                        tp=recovered.tp,
+                        sl=recovered.sl,
+                        status=st,
+                    )
+                elif not positions:
                     last_p = last_price if last_price is not None else self.terminal.get_mid_price()
-                    for rec in stale_open:
-                        ep = float(rec.get("entry_price", 0.0) or 0.0)
-                        vol = float(rec.get("lot_size", 0.01) or 0.01)
-                        side_r = str(rec.get("side", "buy")).lower()
-                        pnl = None
-                        out = "closed"
-                        if last_p is not None and ep > 0:
-                            pts = (float(last_p) - ep) if side_r == "buy" else (ep - float(last_p))
-                            pnl = round(pts * vol * 100.0, 2)
-                            out = "win" if pnl > 1e-6 else ("loss" if pnl < -1e-6 else "breakeven")
+                    pnl = None
+                    out = "closed"
+                    if last_p is not None and ep > 0:
+                        pts = (float(last_p) - ep) if side_r == "buy" else (ep - float(last_p))
+                        pnl = round(pts * vol * 100.0, 2)
+                        out = "win" if pnl > 1e-6 else ("loss" if pnl < -1e-6 else "breakeven")
+                    self.learning_journal.record_close(
+                        rec["trade_id"],
+                        exit_price=last_p,
+                        pnl_usd=pnl,
+                        outcome=out,
+                        close_reason="reconciled closed in Exness panel",
+                        status="closed",
+                    )
+            if not positions and open_agent_recs:
+                self.journal.record("reconcile", action="cleared_stale_memory", count=len(open_agent_recs))
+
+        # 3) Adopt ALL remaining unmatched Exness rows as user manual trades (Veto-only: NEVER modify TP/SL!)
+        unmatched_rows = [r for idx, r in enumerate(parsed_rows) if idx not in matched_indices]
+        prev_manual = list(self.manual_trades)
+        new_manual: list[dict[str, Any]] = []
+        used_prev: set[int] = set()
+
+        for r in unmatched_rows:
+            prev_match: dict[str, Any] | None = None
+            for pidx, pm in enumerate(prev_manual):
+                if pidx in used_prev:
+                    continue
+                if self._matches_trade_sig(
+                    r,
+                    side=str(pm["side"]),
+                    entry=float(pm["entry"]),
+                    volume=float(pm["volume"]),
+                    row_id=pm.get("id"),
+                ):
+                    used_prev.add(pidx)
+                    prev_match = pm
+                    break
+
+            learn_id = prev_match.get("learning_id", "") if prev_match else ""
+            opened_at = prev_match.get("opened_at") if prev_match else datetime.now().isoformat(timespec="seconds")
+            if prev_match is None:
+                if self.learning_journal is not None:
+                    for rec in self.learning_journal.open_entries(source="manual"):
+                        if self._matches_trade_sig(
+                            r,
+                            side=str(rec.get("side", "buy")).lower(),
+                            entry=float(rec.get("entry_price", 0.0) or 0.0),
+                            volume=float(rec.get("lot_size", 0.01) or 0.01),
+                        ):
+                            learn_id = str(rec.get("trade_id", ""))
+                            opened_at = str(rec.get("entry_time") or opened_at)
+                            break
+                    if not learn_id:
+                        rec = self.learning_journal.record_open(
+                            symbol=str(self.config.get("terminal", {}).get("symbol", "XAU/USD")),
+                            side=r["side"],
+                            lot_size=r["volume"],
+                            entry_price=r["entry"],
+                            tp=float(r["tp"] or 0.0),
+                            sl=float(r["sl"] or 0.0),
+                            signal_reason="manual-trade",
+                            source="manual",
+                        )
+                        learn_id = str(rec.get("trade_id", ""))
+                        self.learning_journal.mark_verification(
+                            learn_id, verified=True, note="manual_adopted", status="open"
+                        )
+                self.journal.record(
+                    "manual_open",
+                    side=r["side"],
+                    entry=r["entry"],
+                    volume=r["volume"],
+                    tp=r["tp"],
+                    sl=r["sl"],
+                    id=r.get("id"),
+                )
+
+            item = dict(r)
+            item["opened_at"] = opened_at
+            item["learning_id"] = learn_id
+            new_manual.append(item)
+
+        # 4) Detect closed manual trades & record broker realized P/L (NEVER guessed from price!)
+        disappeared_manual = [pm for pidx, pm in enumerate(prev_manual) if pidx not in used_prev]
+        if disappeared_manual:
+            closed_fn = getattr(self.terminal, "get_closed_positions", None)
+            closed_rows = list(closed_fn()) if callable(closed_fn) else []
+            single_close = len(disappeared_manual) == 1
+            eq_fn = getattr(self.terminal, "get_equity", None)
+            cur_eq = eq_fn() if callable(eq_fn) else cur_bal
+            for dm in disappeared_manual:
+                realized_pnl, close_px = self._read_broker_realized_pnl_for_manual(
+                    dm,
+                    closed_rows=closed_rows,
+                    current_balance=cur_bal,
+                    prev_balance=prev_bal,
+                    single_close=single_close,
+                )
+                if realized_pnl is not None:
+                    res_tag = "closed-tp" if realized_pnl > 0.01 else ("closed-sl" if realized_pnl < -0.01 else "closed-be")
+                    if self.risk_gate is not None:
+                        self.risk_gate.record_closed_trade(
+                            side=str(dm["side"]),
+                            entry=float(dm["entry"]),
+                            close_price=close_px,
+                            volume=float(dm["volume"]),
+                            result=res_tag,
+                            explicit_pnl_usd=realized_pnl,
+                            balance=cur_bal,
+                            equity=cur_eq,
+                            at_breakeven=(abs(realized_pnl) <= 0.01),
+                        )
+                        self._sync_risk_state_to_panel()
+                    if self.learning_journal is not None and dm.get("learning_id"):
+                        out_lbl = "win" if realized_pnl > 0.01 else ("loss" if realized_pnl < -0.01 else "breakeven")
                         self.learning_journal.record_close(
-                            rec["trade_id"],
-                            exit_price=last_p,
-                            pnl_usd=pnl,
-                            outcome=out,
-                            close_reason="reconciled closed in Exness panel",
+                            str(dm["learning_id"]),
+                            exit_price=close_px,
+                            pnl_usd=realized_pnl,
+                            outcome=out_lbl,
+                            close_reason="manual trade closed on broker",
                             status="closed",
                         )
-                    self.journal.record("reconcile", action="cleared_stale_memory", count=len(stale_open))
-            return None
+                    self.journal.record(
+                        "manual_close",
+                        side=dm["side"],
+                        entry=dm["entry"],
+                        volume=dm["volume"],
+                        close_price=close_px,
+                        pnl_usd=realized_pnl,
+                        result=res_tag,
+                    )
+                else:
+                    if self.learning_journal is not None and dm.get("learning_id"):
+                        self.learning_journal.record_close(
+                            str(dm["learning_id"]),
+                            exit_price=None,
+                            pnl_usd=None,
+                            outcome="unknown",
+                            close_reason="manual close realized PnL unavailable from broker",
+                            status="unknown",
+                        )
+                    self.journal.record(
+                        "manual_close_unknown",
+                        side=dm["side"],
+                        entry=dm["entry"],
+                        volume=dm["volume"],
+                    )
 
-        pos = positions[0]
-        raw_side = str(pos.get("side") or "").strip().lower()
-        side = raw_side if raw_side in ("buy", "sell") else (
-            self.active_trade.side if self.active_trade is not None else "buy"
-        )
-        entry: float | None = None
-        for num in pos.get("numbers", []):
-            try:
-                val = float(num)
-                if GOLD_MIN_PRICE <= val <= GOLD_MAX_PRICE:
-                    entry = val
-                    break
-            except (TypeError, ValueError):
-                pass
-        if entry is None and self.active_trade is not None:
-            entry = self.active_trade.entry
-        if entry is None:
-            entry = self.terminal.get_mid_price()
-        if entry is None:
-            return self.active_trade
-
-        vol_val = pos.get("volume")
-        volume = float(vol_val) if vol_val is not None else (
-            self.active_trade.volume if self.active_trade is not None else self.state.current_lots()
-        )
-        tp_val = pos.get("tp_price")
-        sl_val = pos.get("sl_price")
-
-        if self.active_trade is not None:
-            if tp_val is not None:
-                self.active_trade.tp = round(float(tp_val), 2)
-            if sl_val is not None:
-                self.active_trade.sl = round(float(sl_val), 2)
-            self.state.set_trade_info(
-                f"{self.active_trade.side.upper()} {self.active_trade.volume:.2f} | "
-                f"Entry {self.active_trade.entry:.2f} | TP {self.active_trade.tp:.2f} | SL {self.active_trade.sl:.2f}"
-            )
-            self.journal.record(
-                "reconcile",
-                action="synced",
-                side=self.active_trade.side,
-                entry=self.active_trade.entry,
-                tp=self.active_trade.tp,
-                sl=self.active_trade.sl,
-            )
-            return self.active_trade
-
-        def_tp, def_sl = compute_tp_sl(side, float(entry), self.tp_distance, self.sl_distance)
-        target_tp = round(float(tp_val), 2) if tp_val is not None else def_tp
-        target_sl = round(float(sl_val), 2) if sl_val is not None else def_sl
-        status = "open"
-        if tp_val is None or sl_val is None:
-            try:
-                self.terminal.set_tp_sl(target_tp, target_sl)
-            except (TerminalError, ControlNotFoundError):
-                status = "unprotected"
-                self.state.set_status("DANGER: Reconciled trade missing TP/SL!", is_alert=True)
-                self.voice.say("Danger! Reconciled open trade is missing stop loss or take profit.")
-
-        recovered = Trade(
-            side=side,
-            entry=round(float(entry), 2),
-            tp=target_tp,
-            sl=target_sl,
-            volume=round(volume, 2),
-            opened_at=datetime.now().isoformat(timespec="seconds"),
-            status=status,
-        )
-        self.active_trade = recovered
-        self.state.set_trade_info(
-            f"{recovered.side.upper()} {recovered.volume:.2f} | Entry {recovered.entry:.2f} | "
-            f"TP {recovered.tp:.2f} | SL {recovered.sl:.2f}"
-        )
-        self.journal.record(
-            "reconcile",
-            action="recovered",
-            side=recovered.side,
-            entry=recovered.entry,
-            tp=recovered.tp,
-            sl=recovered.sl,
-            status=status,
-        )
-        return recovered
+        self.manual_trades = new_manual
+        summary_data = self.open_positions_summary(live_price=last_price)
+        self.state.set_trade_info(summary_data["banner"])
+        if hasattr(self.state, "set_open_trades"):
+            self.state.set_open_trades(summary_data["open_trades"])
+        return self.active_trade
 
     def _classify_live_close(self, trade: Trade, last_price: float | None) -> tuple[str, str]:
         if last_price is None:

@@ -31,6 +31,7 @@ class AgentState:
         vcfg = config.get("voice", {})
         tcfg = config.get("tts", {})
         self._voice_on: bool = bool(vcfg.get("enabled", True))
+        self._advisor_voice_on: bool = bool(vcfg.get("advisor_voice_enabled", True))
         mic_def = vcfg.get("mic_default", None)
         if mic_def is not None:
             if isinstance(mic_def, bool):
@@ -52,6 +53,7 @@ class AgentState:
         self._last_message: str = self._status
         self._is_alert: bool = False
         self._trade_info: str = "No open trade"
+        self._open_trades: list[dict[str, Any]] = []
         self._risk_locked: bool = False
         self._risk_lock_reason: str = ""
         self._rr_ratio: float = round(
@@ -60,11 +62,11 @@ class AgentState:
         )
         cl_cfg = risk_cfg.get("consecutive_losses", {})
         max_cl = int(cl_cfg.get("max_losses", risk_cfg.get("max_consecutive_losses", 3)))
+        dl_usd = risk_cfg.get("daily_loss_limit_usd")
+        dl_txt = "Limit unset" if dl_usd is None else (f"Daily -${float(dl_usd):.2f}" if float(dl_usd) > 0 else "Daily OFF")
         self._risk_summary: str = (
-            f"Lagatar losses: 0/{max_cl} | Ratio: 1:{self._rr_ratio:g} | "
-            f"Daily {float(risk_cfg.get('daily_loss_limit_pct', 3.0)):.1f}%"
+            f"Lagatar losses: 0/{max_cl} | Ratio: 1:{self._rr_ratio:g} | {dl_txt}"
         )
-        self._post_lock_confirm_pending: bool = False
 
     def risk_level(self) -> str:
         with self._lock:
@@ -92,6 +94,15 @@ class AgentState:
     def set_voice(self, enabled: bool) -> None:
         with self._lock:
             self._voice_on = bool(enabled)
+
+    @property
+    def advisor_voice_on(self) -> bool:
+        with self._lock:
+            return self._advisor_voice_on
+
+    def set_advisor_voice(self, enabled: bool) -> None:
+        with self._lock:
+            self._advisor_voice_on = bool(enabled)
 
     @property
     def mic_on(self) -> bool:
@@ -193,6 +204,15 @@ class AgentState:
             self._trade_info = str(text)
 
     @property
+    def open_trades(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(item) for item in self._open_trades]
+
+    def set_open_trades(self, trades: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._open_trades = [dict(item) for item in trades]
+
+    @property
     def risk_locked(self) -> bool:
         with self._lock:
             return self._risk_locked
@@ -216,27 +236,15 @@ class AgentState:
         with self._lock:
             self._rr_ratio = round(float(ratio), 2)
 
-    @property
-    def post_lock_confirm_pending(self) -> bool:
-        with self._lock:
-            return self._post_lock_confirm_pending
-
-    def set_post_lock_confirm_pending(self, pending: bool) -> None:
-        with self._lock:
-            self._post_lock_confirm_pending = bool(pending)
-
     def set_risk_status(
         self,
         *,
         locked: bool,
         reason: str = "",
         summary: str = "",
-        confirm_pending: bool | None = None,
     ) -> None:
         with self._lock:
             self._risk_locked = bool(locked)
             self._risk_lock_reason = str(reason or "")
             if summary:
                 self._risk_summary = str(summary)
-            if confirm_pending is not None:
-                self._post_lock_confirm_pending = bool(confirm_pending)

@@ -179,6 +179,7 @@ class LearningJournal:
         spread_at_entry: float | None = None,
         trade_id: str | None = None,
         entry_time: str | None = None,
+        source: str = "agent",
     ) -> dict[str, Any]:
         with self._lock:
             tid = trade_id or f"tr_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -186,6 +187,7 @@ class LearningJournal:
             rec: dict[str, Any] = {
                 "trade_id": tid,
                 "account_id": self.account_id,
+                "source": str(source or "agent").strip().lower(),
                 "symbol": symbol,
                 "side": side_u,
                 "lot_size": round(float(lot_size), 4),
@@ -265,13 +267,16 @@ class LearningJournal:
             self._save_locked()
             return dict(rec)
 
-    def open_entries(self) -> list[dict[str, Any]]:
+    def open_entries(self, *, source: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                dict(r)
-                for r in self._entries
-                if r.get("exit_time") is None and r.get("reconciliation_status") in ("open", "mismatch", "unknown")
-            ]
+            out: list[dict[str, Any]] = []
+            for r in self._entries:
+                if r.get("exit_time") is not None or r.get("reconciliation_status") not in ("open", "mismatch", "unknown"):
+                    continue
+                if source is not None and str(r.get("source", "agent")).lower() != source.lower():
+                    continue
+                out.append(dict(r))
+            return out
 
     def closed_entries(self) -> list[dict[str, Any]]:
         with self._lock:

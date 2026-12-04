@@ -21,6 +21,7 @@ class Voice:
         enable_audio_io: bool = True,
         user_settings_path: Any = None,
         on_chat_message: Callable[[dict[str, Any]], None] | None = None,
+        journal: Any = None,
     ) -> None:
         self._config = config
         self._state = state
@@ -28,6 +29,7 @@ class Voice:
         self._trade_engine = trade_engine
         self._enable_audio_io = enable_audio_io
         self._user_settings_path = user_settings_path
+        self._journal = journal
         self._chat_listeners: list[Callable[[dict[str, Any]], None]] = []
         if on_chat_message is not None:
             self._chat_listeners.append(on_chat_message)
@@ -44,6 +46,7 @@ class Voice:
             project_root=PROJECT_ROOT,
             enable_audio_io=self._enable_audio_io,
             user_settings_path=self._user_settings_path,
+            journal=self._journal,
         )
         for cb in self._chat_listeners:
             eng.add_chat_listener(cb)
@@ -84,6 +87,9 @@ class Voice:
 
     def set_voice_enabled(self, enabled: bool) -> bool:
         return self._live.set_voice_enabled(enabled)
+
+    def set_advisor_voice_enabled(self, enabled: bool) -> bool:
+        return self._live.set_advisor_voice_enabled(enabled)
 
     def can_speak_audio(self) -> bool:
         return self._live.can_speak_audio()
@@ -140,8 +146,12 @@ class Voice:
             print(f"[Qamar Voice] {clean}")
             return
         try:
-            self._engine.speak(clean, enabled_fn=lambda: bool(self._state.voice_on and self._state.mic_on))
+            self._engine.speak(clean, enabled_fn=lambda: bool(self._state.voice_on))
         except Exception as exc:
+            err_msg = f"TTS Error: {exc}"
+            self._state.set_status(err_msg, is_alert=True)
+            if self._journal is not None:
+                self._journal.record("voice_tts_error", error=str(exc), text=clean[:120])
             print(f"[Qamar Voice] {clean} ({exc})")
 
     def stop(self) -> None:

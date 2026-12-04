@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
@@ -77,7 +79,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "action": "none",
             "balance_point": None,
         },
-        "daily_loss_limit_pct": 3.0,
+        "daily_loss_limit_usd": None,
         "equity_drawdown_lock_pct": 5.0,
         "daily_reset_timezone": "Asia/Karachi",
         "daily_reset_hour": 0,
@@ -85,11 +87,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consecutive_losses": {
             "max_losses": 3,
             "count_mode": "realized_loss_reset_on_win_ignore_be",
-            "lock_duration": "day",
-            "cooldown_minutes": 60,
-            "lock_reset_mode": "manual",
-            "post_lock_mode": "small_lot",
-            "post_lock_first_trade_lot": 0.005,
         },
         "max_open_positions": 1,
         "max_total_exposure_lots": 0.05,
@@ -111,6 +108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "models_dir": "models/voice",
         "speed": 1.05,
         "narration_enabled": True,
+        "advisor_voice_enabled": True,
         "narration_interval_seconds": 60,
         "commentary_silence_seconds": 60,
         "call_enabled": True,
@@ -237,8 +235,9 @@ def _validate_config(cfg: dict[str, Any]) -> None:
     for name, val in lots.items():
         if float(val) <= 0:
             raise ValueError(f"Config error: risk.lots.{name} must be greater than 0.")
-    if float(risk_cfg.get("daily_loss_limit_pct", 3.0)) < 0:
-        raise ValueError("Config error: risk.daily_loss_limit_pct cannot be negative.")
+    dl_usd = risk_cfg.get("daily_loss_limit_usd")
+    if dl_usd is not None and float(dl_usd) < 0:
+        raise ValueError("Config error: risk.daily_loss_limit_usd cannot be negative.")
     if float(risk_cfg.get("equity_drawdown_lock_pct", 5.0)) < 0:
         raise ValueError("Config error: risk.equity_drawdown_lock_pct cannot be negative.")
     if not (0 <= int(risk_cfg.get("daily_reset_hour", 0)) <= 23):
@@ -271,16 +270,6 @@ def _validate_config(cfg: dict[str, Any]) -> None:
     if isinstance(cl_cfg, dict):
         if int(cl_cfg.get("max_losses", risk_cfg.get("max_consecutive_losses", 3))) < 0:
             raise ValueError("Config error: risk.consecutive_losses.max_losses cannot be negative.")
-        if int(cl_cfg.get("cooldown_minutes", 60)) < 1:
-            raise ValueError("Config error: risk.consecutive_losses.cooldown_minutes must be at least 1.")
-        if str(cl_cfg.get("lock_duration", "day")).strip().lower() not in ("day", "cooldown", "manual"):
-            raise ValueError("Config error: risk.consecutive_losses.lock_duration must be 'day', 'cooldown', or 'manual'.")
-        if str(cl_cfg.get("lock_reset_mode", "manual")).strip().lower() not in ("manual", "auto"):
-            raise ValueError("Config error: risk.consecutive_losses.lock_reset_mode must be 'manual' or 'auto'.")
-        if str(cl_cfg.get("post_lock_mode", "small_lot")).strip().lower() not in ("normal", "small_lot", "confirm"):
-            raise ValueError("Config error: risk.consecutive_losses.post_lock_mode must be 'normal', 'small_lot', or 'confirm'.")
-        if float(cl_cfg.get("post_lock_first_trade_lot", 0.005)) <= 0:
-            raise ValueError("Config error: risk.consecutive_losses.post_lock_first_trade_lot must be greater than 0.")
     if float(strat.get("min_swing_size", 1.0)) <= 0:
         raise ValueError("Config error: strategy.min_swing_size must be greater than 0.")
     if float(strat.get("max_spatial_gap", 0.35)) < 0:
@@ -351,10 +340,100 @@ def _sync_aliases(loaded: dict[str, Any], merged: dict[str, Any]) -> None:
 
     raw_cl = raw_rk.get("consecutive_losses", {}) if isinstance(raw_rk.get("consecutive_losses"), dict) else {}
     cl = rcfg.setdefault("consecutive_losses", {})
-    if "max_losses" in raw_cl and "max_consecutive_losses" not in raw_rk:
-        rcfg["max_consecutive_losses"] = int(cl["max_losses"])
-    elif "max_consecutive_losses" in raw_rk and "max_losses" not in raw_cl:
-        cl["max_losses"] = int(rcfg["max_consecutive_losses"])
+    if isinstance(cl, dict):
+        for dead_k in (
+            "lock_duration",
+            "cooldown_minutes",
+            "lock_reset_mode",
+            "post_lock_mode",
+            "post_lock_first_trade_lot",
+        ):
+            cl.pop(dead_k, None)
+        if "max_losses" in raw_cl and "max_consecutive_losses" not in raw_rk:
+            rcfg["max_consecutive_losses"] = int(cl["max_losses"])
+        elif "max_consecutive_losses" in raw_rk and "max_losses" not in raw_cl:
+            cl["max_losses"] = int(rcfg["max_consecutive_losses"])
+
+
+def _read_known_equity_for_migration(base_dir: Path) -> float | None:
+    """Looks for live day_start_equity / last_equity across risk_state*.json for one-time %->$ migration."""
+    candidates = sorted(
+        base_dir.glob("risk_state*.json"),
+        key=lambda p: (0 if p.name != "risk_state.json" else 1, -p.stat().st_mtime),
+    )
+    for sf in candidates:
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in ("day_start_equity", "last_equity", "last_balance"):
+            val = data.get(key)
+            if val is not None:
+                try:
+                    fv = float(val)
+                    if fv > 0:
+                        return fv
+                except (TypeError, ValueError):
+                    pass
+    return None
+
+
+def _migrate_legacy_risk_keys(cfg_path: Path, loaded: dict[str, Any], merged: dict[str, Any]) -> None:
+    """One-time migration from legacy risk.daily_loss_limit_pct to risk.daily_loss_limit_usd and removal of dead keys."""
+    raw_rk = loaded.get("risk", {})
+    if not isinstance(raw_rk, dict):
+        return
+    rk_merged = merged.setdefault("risk", {})
+    rk_merged.pop("daily_loss_limit_pct", None)
+
+    legacy_pct = raw_rk.get("daily_loss_limit_pct")
+    needs_pct_migration = "daily_loss_limit_usd" not in raw_rk and legacy_pct is not None
+    if needs_pct_migration:
+        pct_val = max(0.0, float(legacy_pct))
+        if pct_val == 0.0:
+            rk_merged["daily_loss_limit_usd"] = 0.0
+        else:
+            eq = _read_known_equity_for_migration(cfg_path.parent)
+            rk_merged["daily_loss_limit_usd"] = round(eq * (pct_val / 100.0), 2) if eq else None
+
+    dead_flat = ["daily_loss_limit_pct"]
+    raw_cl = raw_rk.get("consecutive_losses", {})
+    dead_cl = (
+        [
+            k
+            for k in (
+                "lock_duration",
+                "cooldown_minutes",
+                "lock_reset_mode",
+                "post_lock_mode",
+                "post_lock_first_trade_lot",
+            )
+            if k in raw_cl
+        ]
+        if isinstance(raw_cl, dict)
+        else []
+    )
+    if (needs_pct_migration or "daily_loss_limit_pct" in raw_rk or dead_cl) and cfg_path.exists():
+        try:
+            if needs_pct_migration or "daily_loss_limit_pct" in raw_rk:
+                save_config_section(
+                    cfg_path,
+                    "risk",
+                    {"daily_loss_limit_usd": rk_merged.get("daily_loss_limit_usd")},
+                    remove_keys=dead_flat,
+                )
+            if dead_cl:
+                save_config_section(
+                    cfg_path,
+                    "risk",
+                    {},
+                    subsection="consecutive_losses",
+                    remove_keys=dead_cl,
+                )
+        except Exception as exc:
+            print(f"[Config migration warning] Could not persist migrated config keys: {exc}")
 
 
 def audit_partial_config(raw_loaded: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -371,7 +450,6 @@ def audit_partial_config(raw_loaded: dict[str, Any]) -> tuple[list[str], list[st
         ("risk", "lots", "Normal"),
         ("risk", "lots", "Medium"),
         ("risk", "lots", "High"),
-        ("risk", "daily_loss_limit_pct"),
         ("risk", "equity_drawdown_lock_pct"),
         ("news_filter",),
         ("news_filter", "minutes_before"),
@@ -391,6 +469,11 @@ def audit_partial_config(raw_loaded: dict[str, Any]) -> tuple[list[str], list[st
         if not ok:
             critical_missing.append(".".join(path))
 
+    raw_rk = raw_loaded.get("risk") if isinstance(raw_loaded.get("risk"), dict) else {}
+    if isinstance(raw_loaded.get("risk"), dict):
+        if "daily_loss_limit_usd" not in raw_rk and "daily_loss_limit_pct" not in raw_rk:
+            critical_missing.append("risk.daily_loss_limit_usd")
+
     for sec in ("terminal", "trading", "strategy", "risk", "news_filter", "voice", "tts", "ai", "safety"):
         if sec not in raw_loaded:
             warnings.append(f"Missing top-level config section '{sec}' (default applied)")
@@ -399,8 +482,8 @@ def audit_partial_config(raw_loaded: dict[str, Any]) -> tuple[list[str], list[st
 
 
 def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
-    """Reads YAML config, merges defaults, and validates values."""
-    cfg_path = Path(path)
+    """Reads YAML config, merges defaults, migrates legacy keys once, and validates values."""
+    cfg_path = Path(path).resolve()
     if not cfg_path.exists():
         raise FileNotFoundError(f"Config file not found: {cfg_path}")
 
@@ -418,6 +501,7 @@ def load_config(path: str | Path = "config.yaml") -> dict[str, Any]:
     warnings, critical_missing = audit_partial_config(loaded)
     merged = _merge(DEFAULT_CONFIG, loaded)
     _sync_aliases(loaded, merged)
+    _migrate_legacy_risk_keys(cfg_path, loaded, merged)
     _validate_config(merged)
     safety = merged.setdefault("safety", {})
     safety["config_warnings"] = warnings
@@ -456,12 +540,14 @@ def save_config_section(
     updates: dict[str, Any],
     *,
     subsection: str | None = None,
+    remove_keys: list[str] | tuple[str, ...] | None = None,
 ) -> None:
     """Updates configurable YAML keys inside section (or section.subsection) while preserving comments."""
-    import re
-
-    cfg_path = Path(path)
-    if not cfg_path.exists() or not updates:
+    cfg_path = Path(path).resolve()
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Config file not found for saving: {cfg_path}")
+    rem_set = set(remove_keys or ())
+    if not updates and not rem_set:
         return
     raw_lines = cfg_path.read_text(encoding="utf-8").splitlines(keepends=True)
     eol = "\r\n" if (raw_lines and raw_lines[0].endswith("\r\n")) else "\n"
@@ -481,22 +567,25 @@ def save_config_section(
     sub_indent = -1
     insert_idx = len(raw_lines)
     updated_keys: set[str] = set()
+    delete_indices: set[int] = set()
 
     for idx, line in enumerate(raw_lines):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
-        if indent == 0 and stripped.endswith(":"):
-            if stripped == f"{section}:":
-                in_sec = True
-                sec_indent = 0
-                insert_idx = idx + 1
+        if indent == 0:
+            hdr_m = re.match(r"^([A-Za-z0-9_]+):\s*(?:#.*)?$", stripped)
+            if hdr_m:
+                if hdr_m.group(1) == section:
+                    in_sec = True
+                    sec_indent = 0
+                    insert_idx = idx + 1
+                    continue
+                if in_sec:
+                    insert_idx = idx
+                    break
                 continue
-            if in_sec:
-                insert_idx = idx
-                break
-            continue
 
         if not in_sec:
             continue
@@ -505,14 +594,17 @@ def save_config_section(
             insert_idx = idx + 1
             if indent == 2:
                 m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
-                if m and m.group(2) in updates and not stripped.endswith(":"):
+                if m and not stripped.endswith(":"):
                     k = m.group(2)
-                    updated_keys.add(k)
-                    line_eol = "\r\n" if line.endswith("\r\n") else "\n"
-                    comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
-                    raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
+                    if k in rem_set:
+                        delete_indices.add(idx)
+                    elif k in updates:
+                        updated_keys.add(k)
+                        line_eol = "\r\n" if line.endswith("\r\n") else "\n"
+                        comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
+                        raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
         else:
-            if stripped == f"{subsection}:" and indent > sec_indent:
+            if re.match(rf"^{re.escape(subsection)}:\s*(?:#.*)?$", stripped) and indent > sec_indent:
                 in_sub = True
                 sub_indent = indent
                 insert_idx = idx + 1
@@ -523,36 +615,68 @@ def save_config_section(
                     break
                 insert_idx = idx + 1
                 m = re.match(r"^(\s+)([A-Za-z0-9_]+):\s*([^#\r\n]*)(.*)$", line.rstrip("\r\n"))
-                if m and m.group(2) in updates:
+                if m:
                     k = m.group(2)
-                    updated_keys.add(k)
-                    line_eol = "\r\n" if line.endswith("\r\n") else "\n"
-                    comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
-                    raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
+                    if k in rem_set:
+                        delete_indices.add(idx)
+                    elif k in updates:
+                        updated_keys.add(k)
+                        line_eol = "\r\n" if line.endswith("\r\n") else "\n"
+                        comment = f" {m.group(4).lstrip()}" if m.group(4).strip() else ""
+                        raw_lines[idx] = f"{m.group(1)}{k}: {_fmt_val(updates[k])}{comment}{line_eol}"
 
+    if not in_sec:
+        raise ValueError(f"Config section '{section}:' not found in {cfg_path}")
+
+    new_lines: list[str] = []
     missing = [(k, v) for k, v in updates.items() if k not in updated_keys]
-    if missing and in_sec:
-        key_indent = "    " if subsection is not None else "  "
+    key_indent = "    " if subsection is not None else "  "
+    for idx, line in enumerate(raw_lines):
+        if idx == insert_idx and missing:
+            if subsection is not None and sub_indent < 0:
+                new_lines.append(f"  {subsection}:{eol}")
+            for k, v in missing:
+                new_lines.append(f"{key_indent}{k}: {_fmt_val(v)}{eol}")
+        if idx not in delete_indices:
+            new_lines.append(line)
+    if insert_idx >= len(raw_lines) and missing:
         if subsection is not None and sub_indent < 0:
-            raw_lines[insert_idx:insert_idx] = [f"  {subsection}:{eol}"] + [
-                f"{key_indent}{k}: {_fmt_val(v)}{eol}" for k, v in missing
-            ]
-        else:
-            raw_lines[insert_idx:insert_idx] = [f"{key_indent}{k}: {_fmt_val(v)}{eol}" for k, v in missing]
+            new_lines.append(f"  {subsection}:{eol}")
+        for k, v in missing:
+            new_lines.append(f"{key_indent}{k}: {_fmt_val(v)}{eol}")
 
-    cfg_path.write_text("".join(raw_lines), encoding="utf-8")
+    rendered = "".join(new_lines)
+    parsed_back = yaml.safe_load(rendered)
+    if not isinstance(parsed_back, dict):
+        raise ValueError(f"Refusing to write invalid YAML back to {cfg_path}")
+    cfg_path.write_text(rendered, encoding="utf-8")
 
 
 def save_risk_settings(path: str | Path, updates: dict[str, Any]) -> None:
     """Updates flat and nested risk settings + rr_ratio inside config.yaml while preserving comments."""
     nested_cl = updates.get("consecutive_losses")
-    flat_risk = {k: v for k, v in updates.items() if k not in ("consecutive_losses", "rr_ratio")}
+    flat_risk = {
+        k: v
+        for k, v in updates.items()
+        if k not in ("consecutive_losses", "rr_ratio", "daily_loss_limit_pct")
+    }
     if isinstance(nested_cl, dict) and "max_losses" in nested_cl:
         flat_risk["max_consecutive_losses"] = int(nested_cl["max_losses"])
     if flat_risk:
-        save_config_section(path, "risk", flat_risk)
+        save_config_section(path, "risk", flat_risk, remove_keys=("daily_loss_limit_pct",))
     if isinstance(nested_cl, dict) and nested_cl:
-        save_config_section(path, "risk", nested_cl, subsection="consecutive_losses")
+        clean_cl = {
+            k: v
+            for k, v in nested_cl.items()
+            if k not in ("lock_duration", "cooldown_minutes", "lock_reset_mode", "post_lock_mode", "post_lock_first_trade_lot")
+        }
+        save_config_section(
+            path,
+            "risk",
+            clean_cl,
+            subsection="consecutive_losses",
+            remove_keys=("lock_duration", "cooldown_minutes", "lock_reset_mode", "post_lock_mode", "post_lock_first_trade_lot"),
+        )
     if "rr_ratio" in updates:
         rr = float(updates["rr_ratio"])
         save_config_section(path, "trading", {"rr_ratio": rr})

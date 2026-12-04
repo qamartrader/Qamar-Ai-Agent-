@@ -26,7 +26,7 @@ trading:
   # TP / SL ki fallback doori & user custom Risk:Reward ratio (default 1:3)
   tp_distance: 5.0
   sl_distance: 3.0
-  rr_ratio: 3.0                # 1:3 target (SL x 3.0, panel se 1.0..10.0 custom)
+  rr_ratio: 3.0 # 1:3 target (SL x 3.0, panel se 1.0..10.0 custom)
   tpsl_fidelity: "strict"      # strict (kabhi off na karein): diya gaya TP/SL cut/change NAHI hoga
 
   # BE + Trailing verified rule:
@@ -49,7 +49,7 @@ strategy:
   sl_wick_buffer: 0.30         # SL offset beyond sweep/reaction extreme wick
   min_sl_distance: 1.00        # minimum SL distance
   max_sl_distance: 5.00        # max $4-$5 risk ceiling on 0.01 lot
-  rr_ratio: 3.0                # 1:3 Risk:Reward TP (mirrors trading.rr_ratio)
+  rr_ratio: 3.0 # 1:3 Risk:Reward TP (mirrors trading.rr_ratio)
   swift_exit_candles: 3        # swift profit exit after 2-3 momentum candles (0 = off)
   min_tp_distance: 0.50        # minimum distance from entry to TP
   vwam_patterns: true          # V/A single-sweep & W/M double-sweep stop-hunt patterns
@@ -83,21 +83,16 @@ risk:
     balance_point: null        # optional USD floor after loss (null = unset)
 
   # Safety Risk Gate limits (configurable yahan aur Panel "Risk" dialog se; Reset manual hai)
-  daily_loss_limit_pct: 3.0        # equity ka 3% (e.g. $466.96 par ~$14.01); 0 = off
-  equity_drawdown_lock_pct: 5.0    # peak equity se 5% drawdown par lock; 0 = off
+  daily_loss_limit_usd: 14.01 # daily loss limit in USD (migrated 3% of $466.96 day-start equity; 0 = off)
+  equity_drawdown_lock_pct: 5.0 # peak equity se itne % neeche aaye to trading lock; 0 = off
   daily_reset_timezone: "Asia/Karachi"
-  daily_reset_hour: 0              # Pakistan time daily counter reset (locked state manual Reset se khulega)
-  max_consecutive_losses: 3        # default 3 lagatar losses par lock (0 = off)
+  daily_reset_hour: 0 # Pakistan time daily counter reset (locked state manual Reset se khulega)
+  max_consecutive_losses: 3 # default 3 lagatar realized losses par lock (0 = off)
   consecutive_losses:
-    max_losses: 3                  # custom count (default 3, 0 = OFF)
+    max_losses: 3 # custom count (default 3, 0 = OFF)
     count_mode: "realized_loss_reset_on_win_ignore_be" # realized losses only; win=0; BE ignored
-    lock_duration: "day"           # "day" (Karachi midnight) | "cooldown" (minutes) | "manual"
-    cooldown_minutes: 60           # fixed cooldown minutes when lock_duration == "cooldown"
-    lock_reset_mode: "manual"      # "manual" (Reset button only) | "auto"
-    post_lock_mode: "small_lot"    # "normal" | "small_lot" | "confirm"
-    post_lock_first_trade_lot: 0.005 # first trade after lock opens uses small lot (default Low 0.005)
-  max_open_positions: 1            # ek waqt mein max open positions (default 1)
-  max_total_exposure_lots: 0.05    # total open exposure limit (lots); 0 = off
+  max_open_positions: 1 # ek waqt mein max open positions (default 1)
+  max_total_exposure_lots: 0.05 # total open exposure limit (lots); 0 = off
   commission_per_lot: 0.0          # optional USD round-trip commission per lot
   state_file: "risk_state.json"    # lock status restart par bhi barqarar rakhega
 
@@ -115,13 +110,14 @@ voice:
   enabled: true
   models_dir: "models/voice"
   speed: 1.05                  # normal natural speaking speed (0.7 - 1.5)
-  narration_enabled: true      # proactive live market commentary during active call (requires mic ON)
+  narration_enabled: true      # proactive live market commentary & advisor speech (even when Mic is OFF)
+  advisor_voice_enabled: true  # explicit Advisor Voice toggle (speaks advice whenever Voice is ON)
   narration_interval_seconds: 60 # slow market commentary every 60s (+ 60s pause after chat)
   commentary_silence_seconds: 60 # chat ke baad 60s khamoshi ke baad hi commentary
   call_enabled: true           # always-listening mic + VAD + barge-in call loop
-  mic_default: "off"           # shuru mein mic band (agent khud se kabhi awaz shuru na kare)
-  mic_enabled: false           # Mic ON/OFF default OFF (panel/chat mic icon se call shuru)
-  auto_commentary: false       # mic OFF ho to auto commentary band
+  mic_default: "off"           # shuru mein mic band (listening OFF; speaking controls alag hain)
+  mic_enabled: false           # Mic (listening) ON/OFF default OFF
+  auto_commentary: false       # optional ambient idle narration flag
   single_speech_lock: true     # ek waqt mein sirf ek hi awaz / TTS chalega
   stop_old_on_switch: true     # chat shuru hone / switch par purani awaz foran band
   chat_and_voice_same_history: true # chat aur voice ek hi conversation history

@@ -635,6 +635,7 @@ class BilingualTTS:
         self.never_skip_chunk = bool(vocfg.get("never_skip_chunk", True))
 
         self.backend_name: str = "edge"
+        self.last_error: str = ""
         self._deferred_chunks: deque[str] = deque(maxlen=50)
 
     def reset_stop(self) -> None:
@@ -915,6 +916,7 @@ class BilingualTTS:
                     fetch_kw["total_timeout_s"] = 13.0 if attempt == 0 else 15.0
                 samples, sr = self._fetch_edge_pcm(prepared, self.active_voice, **fetch_kw)
                 dur_ms = round(len(samples) / float(sr) * 1000.0, 1) if len(samples) else 0.0
+                self.last_error = ""
                 return {
                     "samples": samples,
                     "sr": sr,
@@ -947,6 +949,7 @@ class BilingualTTS:
                 )
 
         # Never switch to any other voice: keep failed chunk in bounded deferred queue for later retry
+        self.last_error = last_err or "Edge Asad TTS unavailable after retries"
         self._deferred_chunks.append(clean_text)
         return None
 
@@ -1669,6 +1672,7 @@ class LiveVoiceEngine:
         enable_audio_io: bool = True,
         user_settings_path: str | Path | None = None,
         on_chat_message: Callable[[dict[str, Any]], None] | None = None,
+        journal: Any = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -1677,11 +1681,17 @@ class LiveVoiceEngine:
         self.project_root = project_root
         self.enable_audio_io = enable_audio_io
         self.user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
+        self.journal = journal
 
         vcfg = config.get("voice", {})
         vocfg = config.get("voice_optimization", {})
         scfg = config.get("safety", {})
         self.narration_enabled = bool(vcfg.get("narration_enabled", True))
+        self.advisor_voice_enabled = bool(
+            vcfg.get("advisor_voice_enabled", getattr(state, "advisor_voice_on", True))
+        )
+        if hasattr(self.state, "set_advisor_voice"):
+            self.state.set_advisor_voice(self.advisor_voice_enabled)
         self.narration_interval = max(
             10.0,
             float(vocfg.get("narration_interval_seconds", vcfg.get("narration_interval_seconds", 60))),
@@ -1756,6 +1766,7 @@ class LiveVoiceEngine:
         self._last_spoke_mono = time.monotonic() - max(0.0, self.narration_interval - 5.0)
         self._last_event_mono: dict[str, float] = {}
         self._last_level_touch: dict[tuple[str, float], float] = {}
+        self._last_tts_error_mono: float = 0.0
 
         self._mic: LocalVADMic | None = None
         if self.enable_audio_io and self.call_enabled:
@@ -1764,9 +1775,7 @@ class LiveVoiceEngine:
                 on_utterance=self._enqueue_utterance,
                 on_barge_in=self.interrupt,
                 speaker_active=self.tts.is_speaking,
-                active_fn=lambda: bool(
-                    self.state.voice_on and getattr(self.state, "mic_on", True) and not self._stop_all.is_set()
-                ),
+                active_fn=self.can_listen_mic,
                 tts_telemetry_fn=lambda: self.tts.playback_telemetry,
             )
             self._mic.on_ptt_utterance = self._enqueue_ptt_utterance
@@ -1841,17 +1850,30 @@ class LiveVoiceEngine:
                 pass
         return entry
 
+    def can_listen_mic(self) -> bool:
+        """True only when agent is active AND user turned Mic input ON (decoupled from speakers)."""
+        return bool(not self._stop_all.is_set() and getattr(self.state, "mic_on", False))
+
     def can_speak_audio(self) -> bool:
-        """True only when agent is active AND both Voice and Mic call toggle are ON."""
+        """True when agent is active AND Voice output switch is ON (independent of Mic input)."""
+        return bool(not self._stop_all.is_set() and getattr(self.state, "voice_on", True))
+
+    def can_speak_advisor(self) -> bool:
+        """True when Voice output AND Advisor Voice switch are both ON (independent of Mic input)."""
         return bool(
-            not self._stop_all.is_set()
-            and getattr(self.state, "voice_on", True)
-            and getattr(self.state, "mic_on", False)
+            self.can_speak_audio()
+            and self.advisor_voice_enabled
+            and getattr(self.state, "advisor_voice_on", True)
         )
+
+    def can_speak_for_kind(self, kind: str) -> bool:
+        if str(kind or "chat").strip().lower() in ("commentary", "advisor"):
+            return self.can_speak_advisor()
+        return self.can_speak_audio()
 
     def _can_allow_commentary_locked(self) -> bool:
         """Assumes caller holds self._state_lock."""
-        if self._stop_all.is_set() or not self.can_speak_audio():
+        if self._stop_all.is_set() or not self.can_speak_advisor():
             return False
         if self.speech_state == "SPEAKING_CHAT":
             return False
@@ -1863,14 +1885,14 @@ class LiveVoiceEngine:
         return True
 
     def can_start_commentary(self) -> bool:
-        """True ONLY when state is IDLE, no chat is pending, Mic ON, and >=60s elapsed since last chat."""
+        """True ONLY when state is IDLE, no chat is pending, Advisor Voice ON, and >=60s elapsed since last chat."""
         with self._state_lock:
             return self.speech_state == "IDLE" and self._can_allow_commentary_locked()
 
     def transition_speech_state(self, new_state: str) -> bool:
-        """Enforces IDLE <-> SPEAKING_CHAT and IDLE <-> SPEAKING_COMMENTARY (never SPEAKING_CHAT -> SPEAKING_COMMENTARY)."""
+        """Enforces IDLE <-> SPEAKING_CHAT / SPEAKING_ADVISOR / SPEAKING_COMMENTARY."""
         target = str(new_state or "").strip().upper()
-        if target not in ("IDLE", "SPEAKING_CHAT", "SPEAKING_COMMENTARY"):
+        if target not in ("IDLE", "SPEAKING_CHAT", "SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"):
             raise ValueError(f"Invalid speech_state: {new_state}")
         with self._state_lock:
             if target == "IDLE":
@@ -1881,6 +1903,11 @@ class LiveVoiceEngine:
             if target == "SPEAKING_CHAT":
                 self._last_chat_activity_mono = time.monotonic()
                 self.speech_state = "SPEAKING_CHAT"
+                return True
+            if target == "SPEAKING_ADVISOR":
+                if self.speech_state == "SPEAKING_CHAT" or not self.can_speak_advisor():
+                    return False
+                self.speech_state = "SPEAKING_ADVISOR"
                 return True
             # SPEAKING_COMMENTARY
             if self.speech_state == "SPEAKING_CHAT":
@@ -1893,11 +1920,11 @@ class LiveVoiceEngine:
             return True
 
     def _abort_commentary_for_chat(self) -> None:
-        """Immediately halts any running/queued commentary when user types or speaks in chat."""
+        """Immediately halts any running/queued commentary or proactive advisor audio when user interacts."""
         with self._state_lock:
             self._last_chat_activity_mono = time.monotonic()
             need_abort = (
-                self.speech_state == "SPEAKING_COMMENTARY"
+                self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR")
                 or (
                     not self._user_turn_busy.is_set()
                     and (
@@ -1932,18 +1959,15 @@ class LiveVoiceEngine:
         self._last_play_finished_mono = 0.0
 
     def set_mic_enabled(self, enabled: bool) -> bool:
-        """Muse-style single-tap call control: Mic OFF -> stop_all_speech(); Mic ON -> start live call."""
+        """Controls Mic listening ONLY — never mutes Voice or Advisor speaker output."""
         flag = bool(enabled)
+        self.state.set_mic(flag)
         if not flag:
-            self.state.set_mic(False)
-            self.stop_all_speech(kill_children=False)
+            if self._mic is not None:
+                self._mic.stop()
             self._drain_queue(self._utterance_queue)
             return False
-        self.state.set_voice(True)
-        self.state.set_mic(True)
         if not self._stop_all.is_set():
-            self._cancel_speech.clear()
-            self.tts.reset_stop()
             self.start_call()
         return True
 
@@ -1956,6 +1980,54 @@ class LiveVoiceEngine:
             self._cancel_speech.clear()
             self.tts.reset_stop()
         return flag
+
+    def set_advisor_voice_enabled(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        self.advisor_voice_enabled = flag
+        if hasattr(self.state, "set_advisor_voice"):
+            self.state.set_advisor_voice(flag)
+        if not flag:
+            with self._state_lock:
+                halting_advisor = self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR")
+            if halting_advisor:
+                self.stop_all_speech(kill_children=False)
+                if not self._stop_all.is_set() and getattr(self.state, "voice_on", True):
+                    self._cancel_speech.clear()
+                    self.tts.reset_stop()
+        elif not self._stop_all.is_set() and getattr(self.state, "voice_on", True):
+            self._cancel_speech.clear()
+            self.tts.reset_stop()
+        return flag
+
+    def _report_tts_error(self, error_msg: str, chunk_text: str = "") -> None:
+        """Surfaces Edge TTS failures cleanly to panel alert, chat, and trades_log journal."""
+        raw_err = str(error_msg or "").strip() or "Edge Asad TTS unavailable"
+        short_err = raw_err[:120]
+        now = time.monotonic()
+        with self._state_lock:
+            should_alert = (now - self._last_tts_error_mono) >= 15.0
+            if should_alert:
+                self._last_tts_error_mono = now
+        if should_alert:
+            alert_text = f"Advisor voice audio failed (Edge TTS): {short_err}"
+            if hasattr(self.state, "set_status"):
+                try:
+                    self.state.set_status(alert_text, is_alert=True)
+                except Exception:
+                    pass
+            try:
+                self._emit_chat("agent", alert_text, source="voice_error")
+            except Exception:
+                pass
+            if self.journal is not None and hasattr(self.journal, "record"):
+                try:
+                    self.journal.record(
+                        "voice_tts_error",
+                        error=raw_err[:240],
+                        text=str(chunk_text or "")[:160],
+                    )
+                except Exception:
+                    pass
 
     def get_active_voice(self) -> str:
         return self.tts.active_voice
@@ -2026,9 +2098,9 @@ class LiveVoiceEngine:
     def start_call(self) -> None:
         if self._stop_all.is_set():
             return
+        if self.can_speak_audio():
+            threading.Thread(target=self._warmup_engines, daemon=True, name="qamar-voice-warmup").start()
         if self._mic is not None and self.call_enabled and self.auto_start_call:
-            if self.can_speak_audio():
-                threading.Thread(target=self._warmup_engines, daemon=True, name="qamar-voice-warmup").start()
             self._mic.start()
 
     def stop_call(self) -> None:
@@ -2094,13 +2166,16 @@ class LiveVoiceEngine:
         self.stop_all_speech(kill_children=False)
 
     def _enqueue_chunks(self, text: str, *, kind: str = "chat") -> None:
-        norm_kind = "commentary" if kind == "commentary" else "chat"
+        raw_kind = str(kind or "chat").strip().lower()
+        norm_kind = raw_kind if raw_kind in ("commentary", "advisor") else "chat"
         if norm_kind == "commentary" and not self._can_allow_commentary_enqueue():
+            return
+        if norm_kind == "advisor" and not self.can_speak_advisor():
             return
         chunks = split_into_voice_chunks(text, max_words=self.chunk_max_words)
         added_chat = 0
         for ch in chunks:
-            if not self.can_speak_audio():
+            if not self.can_speak_for_kind(norm_kind):
                 break
             self._speak_queue.put((norm_kind, ch))
             if norm_kind == "chat":
@@ -2159,7 +2234,8 @@ class LiveVoiceEngine:
         clean = sanitize_spoken_text(text)
         if not clean:
             return
-        norm_kind = "commentary" if kind == "commentary" else "chat"
+        raw_kind = str(kind or "chat").strip().lower()
+        norm_kind = raw_kind if raw_kind in ("commentary", "advisor") else "chat"
         if norm_kind == "commentary":
             clean = self._first_sentence_only(clean)
             if not clean:
@@ -2175,35 +2251,41 @@ class LiveVoiceEngine:
                         return
                     self._last_commentary_text = clean
                     self._last_commentary_spoken_mono = time.monotonic()
-            else:
+            elif norm_kind == "chat":
                 with self._state_lock:
                     self._last_chat_activity_mono = time.monotonic()
-            self._emit_chat("agent", clean, source="voice")
+            chat_src = "advisor" if norm_kind == "advisor" else "voice"
+            self._emit_chat("agent", clean, source=chat_src)
             self.llm.record_spoken(clean)
             self._last_spoken_sentence = clean
-            if not self.can_speak_audio():
+            if not self.can_speak_for_kind(norm_kind):
                 return
             self._prepare_speech_turn(kind=norm_kind)
             self._last_spoke_mono = time.monotonic()
             self._enqueue_chunks(clean, kind=norm_kind)
 
     def notify_event(self, event_type: str, summary: str, payload: dict[str, Any] | None = None) -> None:
-        """Receives real trading events asynchronously; routine commentary respects IDLE + 60s chat quiet."""
+        """Receives real trading events asynchronously; advisor alerts speak whenever Voice & Advisor Voice are ON."""
         if self._stop_all.is_set():
             return
         now = time.monotonic()
+        advisor_events = ("signal", "trade_opened", "trade_closed", "alert", "advisor")
 
-        # When Mic is OFF (or narration disabled): ZERO auto commentary or candle speech
         if not self.can_speak_audio():
-            if event_type in ("signal", "trade_opened", "trade_closed", "alert", "level_touch"):
+            if event_type in advisor_events or event_type == "level_touch":
                 if now - self._last_event_mono.get(event_type, 0.0) >= 5.0:
                     self._last_event_mono[event_type] = now
                     self._emit_chat("agent", summary, source="voice")
             return
 
-        if not self.narration_enabled:
+        if event_type in advisor_events:
+            if now - self._last_event_mono.get(event_type, 0.0) < 5.0:
+                return
+            self._last_event_mono[event_type] = now
+            self.say(summary, kind="advisor")
             return
-        if not self.can_start_commentary():
+
+        if not self.narration_enabled or not self.can_start_commentary():
             return
 
         if event_type == "candle_closed":
@@ -2229,8 +2311,7 @@ class LiveVoiceEngine:
         if now - self._last_event_mono.get(event_type, 0.0) < 5.0:
             return
         self._last_event_mono[event_type] = now
-        ev_kind = "chat" if event_type in ("signal", "trade_opened", "trade_closed", "alert") else "commentary"
-        self.say(summary, kind=ev_kind)
+        self.say(summary, kind="commentary")
 
     def stop(self) -> None:
         if self._stopped_once.is_set():
@@ -2288,7 +2369,7 @@ class LiveVoiceEngine:
                 self._drain_queue(q, drop_none=True)
 
     def _enqueue_utterance(self, audio_f32: Any) -> None:
-        if self.can_speak_audio():
+        if self.can_listen_mic():
             self._abort_commentary_for_chat()
             self._utterance_queue.put(("mic", audio_f32))
 
@@ -2357,7 +2438,7 @@ class LiveVoiceEngine:
                     )
                     self._last_spoken_sentence = spoken_sent
                     chunk_idx += 1
-                    if self.can_speak_audio():
+                    if self.can_speak_for_kind(norm_kind):
                         self._last_spoke_mono = time.monotonic()
                         self._enqueue_chunks(spoken_sent, kind=norm_kind)
                     if norm_kind == "commentary":
@@ -2446,22 +2527,6 @@ class LiveVoiceEngine:
                         self._emit_and_speak_chat_reply("Theek hai, dobara saaf lafzon mein bol dein.", source=source)
                         return True
 
-                rg = getattr(self.trade_engine, "risk_gate", None)
-                if rg is not None and getattr(rg, "post_lock_confirm_pending", False):
-                    low_pl = re.sub(r"[^\w\s\u0600-\u06FF]", " ", clean.lower()).strip()
-                    pl_aff = {"haan", "han", "ji", "jee", "yes", "ok", "okay", "confirm", "allow", "ہاں", "جی"}
-                    pl_toks = low_pl.split()
-                    if pl_toks and (pl_toks[0] in pl_aff or low_pl in pl_aff):
-                        rg.confirm_post_lock_trade()
-                        sync_fn = getattr(self.trade_engine, "_sync_risk_state_to_panel", None)
-                        if callable(sync_fn):
-                            sync_fn()
-                        self._emit_and_speak_chat_reply(
-                            "Post-lock confirmation mil gayi! Ab agli trade rules ke mutabiq khul sakti hai.",
-                            source=source,
-                        )
-                        return True
-
                 if self.advisor.pending_advice is not None and self.trade_engine is not None:
                     snap = self._snapshot()
                     reply = self.advisor.execute_confirmed_advice(
@@ -2489,19 +2554,20 @@ class LiveVoiceEngine:
         inflight: deque[tuple[threading.Event, dict[str, Any], int, str, str, bool]] = deque()
         saw_eof = False
 
-        def _synth_worker(chunk_text: str) -> dict[str, Any]:
-            if self._cancel_speech.is_set() or not self.can_speak_audio():
+        def _synth_worker(chunk_text: str, chunk_kind: str) -> dict[str, Any]:
+            if self._cancel_speech.is_set() or not self.can_speak_for_kind(chunk_kind):
                 return {"status": "INTERRUPTED", "engine": "synth", "samples": None}
             synth_dict = self.tts.synthesize_chunk(
                 chunk_text,
                 cancel_event=self._cancel_speech,
-                enabled_fn=self.can_speak_audio,
+                enabled_fn=lambda: self.can_speak_for_kind(chunk_kind),
                 retry_limit=self.tts_retry,
             )
             if synth_dict is not None:
                 return synth_dict
-            if self._cancel_speech.is_set() or not self.can_speak_audio():
+            if self._cancel_speech.is_set() or not self.can_speak_for_kind(chunk_kind):
                 return {"status": "INTERRUPTED", "engine": "synth", "samples": None}
+            err_detail = str(getattr(self.tts, "last_error", "") or "").strip() or "Edge Asad TTS unavailable after retries"
             return {
                 "samples": None,
                 "sr": 24000,
@@ -2509,7 +2575,7 @@ class LiveVoiceEngine:
                 "status": "MISSED",
                 "retries": self.tts_retry,
                 "buffer_ms": 0.0,
-                "error": "Edge Asad TTS unavailable after retries",
+                "error": err_detail,
             }
 
         def _worker_thread() -> None:
@@ -2518,9 +2584,9 @@ class LiveVoiceEngine:
                 try:
                     if job is None or self._stop_all.is_set():
                         return
-                    chunk_text, done_ev, box = job
+                    chunk_text, chunk_kind, done_ev, box = job
                     try:
-                        box["res"] = _synth_worker(chunk_text)
+                        box["res"] = _synth_worker(chunk_text, chunk_kind)
                     except Exception as exc:
                         box["err"] = exc
                     finally:
@@ -2547,7 +2613,7 @@ class LiveVoiceEngine:
                         saw_eof = True
                         self._speak_queue.task_done()
                         break
-                    if isinstance(raw_item, tuple) and len(raw_item) == 2 and raw_item[0] in ("chat", "commentary"):
+                    if isinstance(raw_item, tuple) and len(raw_item) == 2 and raw_item[0] in ("chat", "commentary", "advisor"):
                         kind, item = str(raw_item[0]), str(raw_item[1])
                     else:
                         kind, item = ("chat", str(raw_item))
@@ -2557,7 +2623,7 @@ class LiveVoiceEngine:
                         self._release_chat_slot(kind)
                         self._speak_queue.task_done()
                         break
-                    if not self.can_speak_audio() or self._cancel_speech.is_set() or (
+                    if not self.can_speak_for_kind(kind) or self._cancel_speech.is_set() or (
                         kind == "commentary" and not self._can_allow_commentary_enqueue()
                     ):
                         self._release_chat_slot(kind)
@@ -2571,7 +2637,7 @@ class LiveVoiceEngine:
                         done_ev.set()
                         inflight.append((done_ev, box, gen_id, kind, item, True))
                     else:
-                        self._synth_work_queue.put((item, done_ev, box))
+                        self._synth_work_queue.put((item, kind, done_ev, box))
                         inflight.append((done_ev, box, gen_id, kind, item, False))
 
                 if self._stop_all.is_set():
@@ -2599,13 +2665,15 @@ class LiveVoiceEngine:
                                 self._log_voice_chunk(item, status="INTERRUPTED", engine="synth")
                                 continue
                             if synth_dict and synth_dict.get("status") == "MISSED" and not self.never_skip_chunk:
-                                self._log_voice_chunk(item, status="MISSED", engine=f"edge:{self.tts.active_voice}", error="synth returned None")
+                                err_txt = str(synth_dict.get("error", "") or "synth returned None")
+                                self._log_voice_chunk(item, status="MISSED", engine=f"edge:{self.tts.active_voice}", error=err_txt)
+                                self._report_tts_error(err_txt, item)
                                 continue
 
                         while not self._stop_all.is_set():
                             with self._gen_lock:
                                 cur_gen = self._generation_id
-                            if cur_gen != gen_id or self._cancel_speech.is_set() or not self.can_speak_audio() or (
+                            if cur_gen != gen_id or self._cancel_speech.is_set() or not self.can_speak_for_kind(kind) or (
                                 kind == "commentary" and not self._can_allow_commentary_enqueue()
                             ):
                                 self._log_voice_chunk(item, status="INTERRUPTED", engine="prefetch")
@@ -2618,6 +2686,7 @@ class LiveVoiceEngine:
                                 continue
                     except Exception as exc:
                         print(f"[Voice warning] Prefetch error: {exc}")
+                        self._report_tts_error(str(exc), item)
                     finally:
                         if not forwarded_to_pcm:
                             self._release_chat_slot(kind)
@@ -2655,11 +2724,15 @@ class LiveVoiceEngine:
                     kind = "chat"
                 with self._gen_lock:
                     cur_gen = self._generation_id
-                if cur_gen != gen_id or not self.can_speak_audio() or self._cancel_speech.is_set():
+                if cur_gen != gen_id or not self.can_speak_for_kind(kind) or self._cancel_speech.is_set():
                     self._log_voice_chunk(chunk_text, status="INTERRUPTED", engine="play")
                     continue
 
-                target_state = "SPEAKING_COMMENTARY" if kind == "commentary" else "SPEAKING_CHAT"
+                target_state = (
+                    "SPEAKING_COMMENTARY"
+                    if kind == "commentary"
+                    else ("SPEAKING_ADVISOR" if kind == "advisor" else "SPEAKING_CHAT")
+                )
                 if not self.transition_speech_state(target_state):
                     self._log_voice_chunk(chunk_text, status="INTERRUPTED", engine="state_gate")
                     continue
@@ -2676,9 +2749,9 @@ class LiveVoiceEngine:
                         chunk_text,
                         cancel_event=self._cancel_speech,
                         enabled_fn=lambda: bool(
-                            self.can_speak_audio()
+                            self.can_speak_for_kind(kind)
                             and not self._cancel_speech.is_set()
-                            and (kind == "chat" or self.speech_state == "SPEAKING_COMMENTARY")
+                            and (kind == "chat" or self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"))
                         ),
                     )
                     play_ms = (time.monotonic() - now_start) * 1000.0
@@ -2694,19 +2767,21 @@ class LiveVoiceEngine:
                     continue
 
                 if synth_dict.get("samples") is None:
+                    err_txt = str(synth_dict.get("error", "") or "Edge Asad TTS returned empty audio")
                     self._log_voice_chunk(
                         chunk_text,
                         status="MISSED",
                         engine=str(synth_dict.get("engine", f"edge:{self.tts.active_voice}")),
                         retries=int(synth_dict.get("retries", 0)),
-                        error=str(synth_dict.get("error", "")),
+                        error=err_txt,
                     )
+                    self._report_tts_error(err_txt, chunk_text)
                     continue
 
                 enabled_fn = lambda: bool(
-                    self.can_speak_audio()
+                    self.can_speak_for_kind(kind)
                     and not self._cancel_speech.is_set()
-                    and (kind == "chat" or self.speech_state == "SPEAKING_COMMENTARY")
+                    and (kind == "chat" or self.speech_state in ("SPEAKING_COMMENTARY", "SPEAKING_ADVISOR"))
                 )
                 played = False
                 play_err = ""
@@ -2722,7 +2797,7 @@ class LiveVoiceEngine:
                         break
                     except Exception as exc:
                         play_err = str(exc)
-                        if self._cancel_speech.is_set() or not self.can_speak_audio() or play_try > 0:
+                        if self._cancel_speech.is_set() or not self.can_speak_for_kind(kind) or play_try > 0:
                             break
                         time.sleep(0.10)
 
@@ -2731,10 +2806,12 @@ class LiveVoiceEngine:
                     self._last_play_finished_mono = time.monotonic()
                     self._last_spoke_mono = self._last_play_finished_mono
                     status = str(synth_dict.get("status", "SPOKEN"))
-                elif self._cancel_speech.is_set() or not self.can_speak_audio():
+                elif self._cancel_speech.is_set() or not self.can_speak_for_kind(kind):
                     status = "INTERRUPTED"
                 else:
                     status = "MISSED"
+                    if play_err:
+                        self._report_tts_error(play_err, chunk_text)
                 self._log_voice_chunk(
                     chunk_text,
                     status=status,
@@ -2769,7 +2846,7 @@ class LiveVoiceEngine:
                     src, audio_f32 = item
                 else:
                     src, audio_f32 = "voice", item
-                if src != "ptt" and (not self.state.voice_on or not getattr(self.state, "mic_on", False)):
+                if src != "ptt" and not self.can_listen_mic():
                     continue
                 if "transcribe" in self.stt.__dict__:
                     transcript, conf = self.stt.transcribe(audio_f32), 1.0
@@ -2786,13 +2863,13 @@ class LiveVoiceEngine:
         while not self._stop_all.is_set():
             if self._stop_all.wait(2.0):
                 break
-            # Hard gate: Mic ON + IDLE + 60s chat quiet + not running duplicates
-            if not self.narration_enabled or not getattr(self.state, "running", False):
+            if not getattr(self.state, "running", False) or not self.can_speak_advisor():
                 continue
-            if not self.can_start_commentary():
-                continue
+            with self._state_lock:
+                idle_ok = self.speech_state == "IDLE" and self._chat_queued_count == 0
             if (
-                self._user_turn_busy.is_set()
+                not idle_ok
+                or self._user_turn_busy.is_set()
                 or self._speech_busy.is_set()
                 or self._prefetch_busy.is_set()
                 or self.tts.is_speaking.is_set()
@@ -2804,7 +2881,10 @@ class LiveVoiceEngine:
             snap = self._snapshot()
             advice = self.advisor.maybe_proactive_advice(snap)
             if advice is not None:
-                self.say(advice.message, kind="commentary")
+                self.say(advice.message, kind="advisor")
+                continue
+
+            if not self.narration_enabled or not self.can_start_commentary():
                 continue
 
             if (time.monotonic() - self._last_spoke_mono) < self.narration_interval:
