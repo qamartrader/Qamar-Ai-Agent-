@@ -201,3 +201,21 @@ safety:
   clear_tts_queue_on_stop: true
   kill_child_audio_processes: true
   # Agent mein koi demo/live flag NAHI hai.
+
+self_audit:
+  enabled: true
+  fast_check_interval_seconds: 5.0       # non-blocking System/Trade/Risk health check interval
+  ai_check_interval_seconds: 30.0        # AI API/model health verification interval
+  internet_check_interval_seconds: 15.0  # lightweight network connectivity check interval
+  report_interval_seconds: 300.0         # periodic historical snapshot + daily JSON report interval
+  alert_cooldown_seconds: 120.0          # duplicate alert suppression cooldown while unhealthy
+  cpu_warn_pct: 85.0
+  cpu_critical_pct: 95.0
+  ram_warn_pct: 85.0
+  ram_critical_pct: 95.0
+  disk_min_free_gb: 1.0
+  ai_latency_warn_ms: 5000.0
+  ai_failure_warn_count: 2
+  ai_failure_critical_count: 4
+  history_file: "audit_history.jsonl"
+  reports_dir: "audit_reports"

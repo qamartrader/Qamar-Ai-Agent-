@@ -199,6 +199,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "clear_tts_queue_on_stop": True,
         "kill_child_audio_processes": True,
     },
+    "self_audit": {
+        "enabled": True,
+        "fast_check_interval_seconds": 5.0,
+        "ai_check_interval_seconds": 30.0,
+        "internet_check_interval_seconds": 15.0,
+        "report_interval_seconds": 300.0,
+        "alert_cooldown_seconds": 120.0,
+        "cpu_warn_pct": 85.0,
+        "cpu_critical_pct": 95.0,
+        "ram_warn_pct": 85.0,
+        "ram_critical_pct": 95.0,
+        "disk_min_free_gb": 1.0,
+        "ai_latency_warn_ms": 5000.0,
+        "ai_failure_warn_count": 2,
+        "ai_failure_critical_count": 4,
+        "history_file": "audit_history.jsonl",
+        "reports_dir": "audit_reports",
+    },
 }
 
 
@@ -318,6 +336,15 @@ def _validate_config(cfg: dict[str, Any]) -> None:
     s_cfg = cfg.get("safety", {})
     if float(s_cfg.get("shutdown_timeout_seconds", 1)) <= 0:
         raise ValueError("Config error: safety.shutdown_timeout_seconds must be greater than 0.")
+    sa_cfg = cfg.get("self_audit", {})
+    if float(sa_cfg.get("fast_check_interval_seconds", 5.0)) <= 0:
+        raise ValueError("Config error: self_audit.fast_check_interval_seconds must be greater than 0.")
+    if float(sa_cfg.get("ai_check_interval_seconds", 30.0)) <= 0:
+        raise ValueError("Config error: self_audit.ai_check_interval_seconds must be greater than 0.")
+    if float(sa_cfg.get("internet_check_interval_seconds", 15.0)) <= 0:
+        raise ValueError("Config error: self_audit.internet_check_interval_seconds must be greater than 0.")
+    if float(sa_cfg.get("report_interval_seconds", 300.0)) <= 0:
+        raise ValueError("Config error: self_audit.report_interval_seconds must be greater than 0.")
     if str(trading.get("tpsl_fidelity", "strict")).strip().lower() != "strict":
         raise ValueError("Config error: trading.tpsl_fidelity must stay 'strict' (never turn off TP/SL fidelity).")
 

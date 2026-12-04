@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 
@@ -267,13 +269,175 @@ class AIAdvisor:
         self._last_consulted_marker: tuple[int, datetime] | None = None
         self._last_consult_ts: float = 0.0
 
+        self._tele_lock = threading.Lock()
+        self._tele_total_calls: int = 0
+        self._tele_success_calls: int = 0
+        self._tele_timeout_errors: int = 0
+        self._tele_invalid_json_errors: int = 0
+        self._tele_decision_failures: int = 0
+        self._tele_consecutive_failures: int = 0
+        self._tele_latencies_ms: deque[float] = deque(maxlen=20)
+        self._tele_last_latency_ms: float | None = None
+        self._tele_api_connected: bool | None = None
+        self._tele_primary_status: str = "UNVERIFIED"
+        self._tele_secondary_status: str = "UNVERIFIED"
+        self._tele_last_error_at: str = ""
+        self._tele_last_success_at: str = ""
+        self._tele_events: deque[dict[str, Any]] = deque(maxlen=50)
+
     def get_api_key(self) -> str:
         return resolve_api_key(self.config, project_root=self.project_root)
 
     def has_api_key(self) -> bool:
         return bool(self.get_api_key())
 
+    def _record_telemetry(
+        self,
+        *,
+        slot: str,
+        ok: bool,
+        latency_ms: float | None,
+        err_kind: str = "",
+        err_msg: str = "",
+    ) -> None:
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._tele_lock:
+            self._tele_total_calls += 1
+            if latency_ms is not None:
+                self._tele_last_latency_ms = round(float(latency_ms), 1)
+                self._tele_latencies_ms.append(float(latency_ms))
+            was_failing = self._tele_consecutive_failures > 0 or self._tele_api_connected is False
+            if ok:
+                self._tele_success_calls += 1
+                self._tele_consecutive_failures = 0
+                self._tele_api_connected = True
+                self._tele_last_success_at = now_iso
+                if slot == "primary":
+                    self._tele_primary_status = "OK"
+                else:
+                    self._tele_secondary_status = "OK"
+                if was_failing:
+                    self._tele_events.append(
+                        {"timestamp": now_iso, "event": "ai_recovered", "model_slot": slot, "latency_ms": self._tele_last_latency_ms}
+                    )
+            else:
+                self._tele_consecutive_failures += 1
+                self._tele_decision_failures += 1
+                self._tele_last_error_at = now_iso
+                if err_kind == "TIMEOUT":
+                    self._tele_timeout_errors += 1
+                    self._tele_api_connected = False
+                elif err_kind == "INVALID_JSON":
+                    self._tele_invalid_json_errors += 1
+                    self._tele_api_connected = True
+                elif err_kind in ("NETWORK", "HTTP", "NO_KEY"):
+                    self._tele_api_connected = False
+                if slot == "primary":
+                    self._tele_primary_status = err_kind or "ERROR"
+                else:
+                    self._tele_secondary_status = err_kind or "ERROR"
+                self._tele_events.append(
+                    {"timestamp": now_iso, "event": "ai_error", "model_slot": slot, "kind": err_kind, "error": err_msg[:140]}
+                )
+
+    def probe_connectivity(self, timeout_s: float = 4.0) -> dict[str, Any]:
+        """Lightweight API connectivity check without modifying strategy or forcing trade entries."""
+        api_key = self.get_api_key()
+        if not api_key:
+            with self._tele_lock:
+                self._tele_api_connected = False
+                self._tele_primary_status = "NO_KEY"
+            return {"connected": False, "reason": "API key missing", "latency_ms": None}
+        base = self.base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            models_url = base[: -len("/chat/completions")] + "/models"
+        else:
+            models_url = base + "/models"
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+        t0 = time.perf_counter()
+        try:
+            resp = requests.get(models_url, headers=headers, timeout=max(1.0, float(timeout_s)))
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            if resp.status_code < 400:
+                model_ids: set[str] = set()
+                try:
+                    payload = resp.json()
+                    for item in payload.get("data", []) or []:
+                        if isinstance(item, dict) and item.get("id"):
+                            model_ids.add(str(item["id"]))
+                except Exception:
+                    pass
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                with self._tele_lock:
+                    was_down = self._tele_api_connected is False
+                    self._tele_api_connected = True
+                    self._tele_last_latency_ms = lat
+                    self._tele_latencies_ms.append(lat)
+                    self._tele_last_success_at = now_iso
+                    if not model_ids or self.model in model_ids:
+                        if self._tele_primary_status == "UNVERIFIED":
+                            self._tele_primary_status = "OK"
+                    else:
+                        self._tele_primary_status = "MISSING_MODEL"
+                    if self.alt_model:
+                        if not model_ids or self.alt_model in model_ids:
+                            if self._tele_secondary_status == "UNVERIFIED":
+                                self._tele_secondary_status = "OK"
+                        else:
+                            self._tele_secondary_status = "MISSING_MODEL"
+                    if was_down:
+                        self._tele_consecutive_failures = 0
+                        self._tele_events.append({"timestamp": now_iso, "event": "ai_probe_recovered", "latency_ms": lat})
+                return {"connected": True, "latency_ms": lat, "models_found": len(model_ids)}
+            msg = f"HTTP {resp.status_code}"
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            with self._tele_lock:
+                self._tele_api_connected = False
+                self._tele_last_latency_ms = lat
+                self._tele_last_error_at = now_iso
+                self._tele_events.append({"timestamp": now_iso, "event": "ai_probe_error", "error": msg})
+            return {"connected": False, "reason": msg, "latency_ms": lat}
+        except requests.Timeout as exc:
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            self._record_telemetry(slot="primary", ok=False, latency_ms=lat, err_kind="TIMEOUT", err_msg=str(exc))
+            return {"connected": False, "reason": f"Timeout ({exc})", "latency_ms": lat}
+        except Exception as exc:
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            self._record_telemetry(slot="primary", ok=False, latency_ms=lat, err_kind="NETWORK", err_msg=str(exc))
+            return {"connected": False, "reason": str(exc), "latency_ms": lat}
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        """Thread-safe AI telemetry snapshot consumed by SelfAuditEngine."""
+        with self._tele_lock:
+            lats = list(self._tele_latencies_ms)
+            avg_lat = round(sum(lats) / len(lats), 1) if lats else None
+            tot = self._tele_total_calls
+            fail_rate = round((self._tele_decision_failures / tot) * 100.0, 1) if tot > 0 else 0.0
+            return {
+                "has_api_key": self.has_api_key(),
+                "primary_model": self.model,
+                "primary_status": self._tele_primary_status if self.has_api_key() else "NO_KEY",
+                "secondary_model": self.alt_model,
+                "secondary_status": self._tele_secondary_status if self.has_api_key() else "NO_KEY",
+                "api_connected": self._tele_api_connected if self.has_api_key() else False,
+                "last_latency_ms": self._tele_last_latency_ms,
+                "avg_latency_ms": avg_lat,
+                "total_calls": tot,
+                "success_calls": self._tele_success_calls,
+                "timeout_errors": self._tele_timeout_errors,
+                "invalid_json_errors": self._tele_invalid_json_errors,
+                "decision_failures": self._tele_decision_failures,
+                "failure_rate_pct": fail_rate,
+                "consecutive_failures": self._tele_consecutive_failures,
+                "last_error": self.last_error,
+                "last_error_at": self._tele_last_error_at,
+                "last_success_at": self._tele_last_success_at,
+                "fail_open": self.fail_open,
+                "recent_events": list(self._tele_events)[-10:],
+            }
+
     def _call_model(self, model_name: str, api_key: str, snapshot: dict[str, Any]) -> AIDecision:
+        slot = "secondary" if (self.alt_model and model_name == self.alt_model) else "primary"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -291,15 +455,55 @@ class AIAdvisor:
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
-        resp = requests.post(self.base_url, headers=headers, json=payload, timeout=self.timeout_seconds)
-        resp.raise_for_status()
-        body = resp.json()
-        choices = body.get("choices") or []
-        if not choices:
-            raise ValueError("Empty AI choices.")
-        msg = choices[0].get("message", {}) or {}
-        content = msg.get("content") or msg.get("reasoning_content") or ""
-        return parse_ai_decision(str(content))
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(self.base_url, headers=headers, json=payload, timeout=self.timeout_seconds)
+            resp.raise_for_status()
+            body = resp.json()
+            choices = body.get("choices") or []
+            if not choices:
+                raise ValueError("Empty AI choices.")
+            msg = choices[0].get("message", {}) or {}
+            content = msg.get("content") or msg.get("reasoning_content") or ""
+            dec = parse_ai_decision(str(content))
+            self._record_telemetry(slot=slot, ok=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+            return dec
+        except requests.Timeout as exc:
+            self._record_telemetry(
+                slot=slot,
+                ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                err_kind="TIMEOUT",
+                err_msg=str(exc),
+            )
+            raise
+        except InvalidAIDecisionError as exc:
+            self._record_telemetry(
+                slot=slot,
+                ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                err_kind="INVALID_JSON",
+                err_msg=str(exc),
+            )
+            raise
+        except requests.RequestException as exc:
+            self._record_telemetry(
+                slot=slot,
+                ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                err_kind="NETWORK",
+                err_msg=str(exc),
+            )
+            raise
+        except Exception as exc:
+            self._record_telemetry(
+                slot=slot,
+                ok=False,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                err_kind="ERROR",
+                err_msg=str(exc),
+            )
+            raise
 
     def consult(self, snapshot: dict[str, Any]) -> AIDecision:
         api_key = self.get_api_key()
@@ -396,6 +600,9 @@ class AIAdvisor:
             return None, {"status": "wait", "reason": "missing-market-data"}
 
         if not self.has_api_key():
+            with self._tele_lock:
+                self._tele_api_connected = False
+                self._tele_primary_status = "NO_KEY"
             if not self.fail_open:
                 self.last_summary = "Qamar AI offline hai — trade ruka hai"
                 return None, {

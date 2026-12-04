@@ -72,6 +72,9 @@ class Voice:
     def get_active_voice(self) -> str:
         return self._live.get_active_voice()
 
+    def get_voice_ai_telemetry(self) -> dict[str, Any]:
+        return self._live.get_voice_ai_telemetry()
+
     def set_active_voice(self, voice_id: str, *, persist: bool = True) -> str:
         return self._live.set_active_voice(voice_id, persist=persist)
 

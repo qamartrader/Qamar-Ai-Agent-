@@ -28,6 +28,7 @@ agent.lock
 *.jsonl
 *.tmp
 error_*.png
+audit_reports/
 
 # OS / Editor files
 .DS_Store

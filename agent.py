@@ -28,6 +28,7 @@ from strategy import (
     aggregate_candles,
     build_strategy,
 )
+from self_audit import SelfAuditEngine
 from terminal import ControlNotFoundError, ExnessTerminal, TerminalError
 from trade_engine import TradeEngine
 from user_settings import get_user_rr_ratio, load_user_settings, save_user_settings, set_user_rr_ratio
@@ -219,6 +220,20 @@ class Agent:
             self.journal.record("config_warning", warnings=cfg_warnings)
         if hasattr(self.voice, "set_state_provider"):
             self.voice.set_state_provider(self._build_voice_state)
+        self.self_audit = SelfAuditEngine(
+            self.config,
+            project_root=root_dir,
+            state=self.state,
+            ai_advisor=self.ai,
+            terminal=self.terminal,
+            trade_engine=self.engine,
+            risk_gate=self.risk_gate,
+            learning_journal=self.learning_journal,
+            journal=self.journal,
+            voice=self.voice,
+            context_provider=self._build_audit_context,
+            on_alert=self._handle_audit_alert,
+        )
         if hasattr(self.voice, "set_trade_engine"):
             self.voice.set_trade_engine(self.engine)
         if hasattr(self.voice, "get_active_voice"):
@@ -491,6 +506,25 @@ class Agent:
         self._sync_risk_state()
         self.journal.record("risk_config_updated", **{k: v for k, v in updates.items()})
 
+    def _build_audit_context(self) -> dict[str, Any]:
+        """Provides cached live context to SelfAuditEngine without calling Playwright cross-thread."""
+        return {
+            "ai_enabled": self.state.ai_on,
+            "agent_running": self.state.running,
+            "worker_alive": bool(self._worker_thread is not None and self._worker_thread.is_alive()),
+            "open_positions": list(self._last_positions),
+            "spread": self._last_spread,
+            "account_id": self._active_account_id,
+            "account_verified": self._account_verified,
+            "config_error": self._config_error,
+        }
+
+    def _handle_audit_alert(self, module: str, status: str, message: str) -> None:
+        """Routes critical/recovery Self-Audit alerts to panel status, chat, and advisor voice."""
+        is_crit = str(status).upper() in ("CRITICAL", "OFFLINE")
+        self.state.set_status(message, is_alert=is_crit)
+        self._voice_event("alert", message, payload={"module": module, "status": status})
+
     def on_start(self) -> None:
         if self._config_error:
             msg = f"Cannot start: invalid config ({self._config_error}). Trading paused safely on 0.01 defaults."
@@ -502,6 +536,7 @@ class Agent:
         self.state.clear_stop()
         if hasattr(self.voice, "restart"):
             self.voice.restart()
+        self.self_audit.start()
         self._reconnect_used = False
         self._news_announced = False
         self._balance_announced = False
@@ -535,6 +570,10 @@ class Agent:
         """Single unified shutdown sequence: stop flags -> audio/queue/children -> trading/lock."""
         with self._shutdown_lock:
             self.state.request_stop()
+            try:
+                self.self_audit.stop()
+            except Exception:
+                pass
             kill_audio_first = bool(self.config.get("safety", {}).get("kill_audio_first", True))
             if kill_audio_first:
                 self._stop_voice_first()
@@ -591,8 +630,16 @@ class Agent:
             config_path=self._config_path,
             on_risk_reset=self.on_risk_reset,
             on_risk_limits_save=self.on_risk_limits_save,
+            get_audit_snapshot=self.self_audit.get_snapshot,
+            on_audit_refresh=lambda: self.self_audit.run_once(
+                probe_ai=True,
+                force_internet_probe=True,
+                persist_report=True,
+            ),
+            on_audit_save_report=self.self_audit.save_daily_report,
         )
         self._panel = panel
+        self.self_audit.start()
         if hasattr(self.voice, "add_chat_listener"):
             self.voice.add_chat_listener(panel.push_chat_message)
         exit_requested = threading.Event()
@@ -728,6 +775,7 @@ class Agent:
             return
 
         self.state.set_running(True)
+        self.self_audit.start()
         self._last_heartbeat = time.monotonic()
         try:
             self.state.set_status("Loading news calendar...")
@@ -1082,6 +1130,37 @@ class Agent:
                 signal_obj = outcome.signal
                 reason = signal_obj.reason
 
+                # Self-Audit pre-entry safety guard (monitoring-only veto if AI validation
+                # unavailable or risk state cannot be verified)
+                risk_card = self.self_audit.risk_monitor.check(
+                    risk_gate=self.risk_gate,
+                    open_positions=positions,
+                    account_id=self._active_account_id,
+                    account_verified=self._account_verified,
+                    config_error=self._config_error,
+                    now_iso=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                if risk_card.get("diagnostics", {}).get("risk_state_verified") is False:
+                    r_msg = (risk_card.get("warnings") or ["Risk state cannot be verified"])[0]
+                    self.decision_ctrl._log_decision("VETO", "risk_audit_block", str(r_msg))
+                    self.state.set_status(str(r_msg), is_alert=True)
+                    self._sleep_poll(poll_s)
+                    continue
+
+                if self.state.ai_on and not bool(self.config.get("ai", {}).get("fail_open", False)):
+                    ai_card = self.self_audit.ai_monitor.check(
+                        ai_advisor=self.ai,
+                        voice=self.voice,
+                        ai_enabled=self.state.ai_on,
+                        now_iso=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    )
+                    if ai_card.get("diagnostics", {}).get("block_ai_entries"):
+                        a_msg = (ai_card.get("warnings") or ["AI health unverified or offline"])[0]
+                        self.decision_ctrl._log_decision("VETO", "ai_audit_block", str(a_msg))
+                        self.state.set_status(str(a_msg), is_alert=True)
+                        self._sleep_poll(poll_s)
+                        continue
+
                 caution = self.learning_journal.check_setup_caution(signal_obj.side, reason)
                 self._last_setup_caution = caution
                 if caution["caution"]:
@@ -1130,6 +1209,7 @@ class Agent:
                     reason=reason,
                     tp=signal_obj.tp,
                     sl=signal_obj.sl,
+                    expected_price=mid_price,
                     swift_exit_candles=signal_obj.swift_exit_candles,
                     stagnation_exit_candles=signal_obj.stagnation_exit_candles,
                     known_positions=positions,
@@ -1158,11 +1238,13 @@ class Agent:
                 if not self._handle_terminal_error(exc):
                     break
             except Exception as exc:
+                self.self_audit.record_exception(exc)
                 traceback.print_exc()
                 self.state.set_status(f"Loop warning: {exc}")
                 self._sleep_poll(poll_s)
 
     def _shutdown(self) -> None:
+        self.self_audit.stop()
         while True:
             try:
                 _fn, done_ev, box = self._terminal_ops_queue.get_nowait()

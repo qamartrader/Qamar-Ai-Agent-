@@ -67,6 +67,7 @@ class AgentState:
         self._risk_summary: str = (
             f"Lagatar losses: 0/{max_cl} | Ratio: 1:{self._rr_ratio:g} | {dl_txt}"
         )
+        self._audit_snapshot: dict[str, Any] = {}
 
     def risk_level(self) -> str:
         with self._lock:
@@ -248,3 +249,12 @@ class AgentState:
             self._risk_lock_reason = str(reason or "")
             if summary:
                 self._risk_summary = str(summary)
+
+    @property
+    def audit_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._audit_snapshot)
+
+    def set_audit_snapshot(self, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            self._audit_snapshot = dict(snapshot or {})

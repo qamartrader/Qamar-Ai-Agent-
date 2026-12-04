@@ -4793,6 +4793,408 @@ def test_2026_12_04_full_answer_once_in_chat_before_choppy_append() -> None:
             eng.stop()
 
 
+def test_self_audit_ai_timeout_offline_blocking_and_recovery() -> None:
+    """Self-Audit AI monitor: unverified warning, timeout/offline blocking, telemetry, and recovery."""
+    from ai_advisor import AIAdvisor
+    from self_audit import SelfAuditEngine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["ai"]["enabled"] = True
+        cfg["ai"]["api_key"] = "test-ai-key"
+        cfg["self_audit"]["ai_failure_warn_count"] = 1
+        cfg["self_audit"]["ai_failure_critical_count"] = 2
+        j = Journal(root / "audit_ai.jsonl")
+        state = AgentState(cfg)
+        ai = AIAdvisor(cfg, project_root=root)
+        alerts: list[tuple[str, str, str]] = []
+        eng = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            state=state,
+            ai_advisor=ai,
+            journal=j,
+            internet_probe_fn=lambda: True,
+            on_alert=lambda mod, st, msg: alerts.append((mod, st, msg)),
+        )
+
+        # 1) Unverified startup connectivity must NEVER be marked HEALTHY
+        snap0 = eng.run_once(probe_ai=False, persist_report=False)
+        ai_card0 = snap0["cards"]["ai"]
+        assert ai_card0["status"] == "WARNING", f"Expected WARNING before AI verify, got {ai_card0}"
+        assert "not been verified" in " ".join(ai_card0["warnings"]).lower()
+
+        # 2) Repeated timeouts escalate to CRITICAL/OFFLINE and block new AI-dependent entries
+        ai._record_telemetry(
+            slot="primary",
+            ok=False,
+            latency_ms=6100.0,
+            err_kind="TIMEOUT",
+            err_msg="Primary API timed out after 5s",
+        )
+        ai._record_telemetry(
+            slot="primary",
+            ok=False,
+            latency_ms=6200.0,
+            err_kind="TIMEOUT",
+            err_msg="Primary API timed out twice",
+        )
+        snap1 = eng.run_once(probe_ai=False, persist_report=False)
+        ai_card1 = snap1["cards"]["ai"]
+        assert ai_card1["status"] in ("CRITICAL", "OFFLINE"), ai_card1
+        assert ai_card1["diagnostics"]["timeout_errors"] >= 2
+        blocked, blk_reason = eng.should_block_ai_entries()
+        assert blocked is True and blk_reason
+        assert any(mod == "ai" and st in ("CRITICAL", "OFFLINE") for mod, st, _ in alerts)
+
+        # 3) Recovery across healthy calls clears block, drops fail rate below threshold, and logs recovery alert
+        for _ in range(5):
+            ai._record_telemetry(
+                slot="primary",
+                ok=True,
+                latency_ms=220.0,
+            )
+        snap2 = eng.run_once(probe_ai=False, persist_report=False)
+        ai_card2 = snap2["cards"]["ai"]
+        assert ai_card2["status"] == "HEALTHY", ai_card2
+        assert ai_card2["diagnostics"]["block_ai_entries"] is False
+        assert eng.should_block_ai_entries()[0] is False
+        assert any(e.get("event") == "ai_recovered" for e in ai_card2["history"])
+        assert any(mod == "ai" and st == "HEALTHY" and "RECOVERED" in msg for mod, st, msg in alerts)
+
+
+def test_self_audit_system_browser_internet_cpu_ram_and_recovery() -> None:
+    """Self-Audit System monitor: CPU/RAM thresholds, browser disconnect, internet outage, recovery, no forced restart."""
+    from self_audit import SelfAuditEngine
+
+    class _FakeTerminal:
+        is_live_terminal = True
+        last_browser_connected: bool | None = True
+        last_browser_error: str | None = None
+        browser_disconnect_count: int = 0
+        last_positions_readable: bool = True
+        last_page_change: str = ""
+        start_calls: int = 0
+        close_calls: int = 0
+
+        def start(self) -> None:
+            self.start_calls += 1
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        state = AgentState(cfg)
+        state.set_running(True)
+        term = _FakeTerminal()
+        net_state = {"ok": True}
+        alerts: list[tuple[str, str, str]] = []
+        eng = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            state=state,
+            terminal=term,
+            internet_probe_fn=lambda: net_state["ok"],
+            context_provider=lambda: {"agent_running": True, "worker_alive": True, "open_positions": []},
+            on_alert=lambda mod, st, msg: alerts.append((mod, st, msg)),
+        )
+
+        # Healthy baseline under normal CPU/RAM/disk
+        with patch.object(eng.system_monitor._os, "read_cpu_pct", return_value=24.0), patch.object(
+            eng.system_monitor._os, "read_ram", return_value=(42.0, 8192.0, 16384.0)
+        ), patch.object(eng.system_monitor._os, "read_disk_free_gb", return_value=(50.0, 35.0)):
+            s0 = eng.run_once(force_internet_probe=True, persist_report=False)
+            assert s0["cards"]["system"]["status"] == "HEALTHY", s0["cards"]["system"]
+
+        # High CPU + RAM warnings
+        with patch.object(eng.system_monitor._os, "read_cpu_pct", return_value=89.0), patch.object(
+            eng.system_monitor._os, "read_ram", return_value=(91.0, 1200.0, 16384.0)
+        ), patch.object(eng.system_monitor._os, "read_disk_free_gb", return_value=(50.0, 35.0)):
+            s_warn = eng.run_once(persist_report=False)
+            assert s_warn["cards"]["system"]["status"] == "WARNING", s_warn["cards"]["system"]
+            warns_txt = " ".join(s_warn["cards"]["system"]["warnings"]).lower()
+            assert "cpu" in warns_txt and "ram" in warns_txt
+
+        # Internet failure + browser disconnect -> CRITICAL, zero auto-restart attempts
+        net_state["ok"] = False
+        term.last_browser_connected = False
+        term.last_browser_error = "Target page closed"
+        term.browser_disconnect_count = 1
+        with patch.object(eng.system_monitor._os, "read_cpu_pct", return_value=20.0), patch.object(
+            eng.system_monitor._os, "read_ram", return_value=(40.0, 8192.0, 16384.0)
+        ), patch.object(eng.system_monitor._os, "read_disk_free_gb", return_value=(50.0, 35.0)):
+            s_crit = eng.run_once(force_internet_probe=True, persist_report=False)
+            assert s_crit["cards"]["system"]["status"] == "CRITICAL", s_crit["cards"]["system"]
+            assert term.start_calls == 0 and term.close_calls == 0
+
+        # Recovery after reconnection
+        net_state["ok"] = True
+        term.last_browser_connected = True
+        term.last_browser_error = None
+        with patch.object(eng.system_monitor._os, "read_cpu_pct", return_value=18.0), patch.object(
+            eng.system_monitor._os, "read_ram", return_value=(39.0, 8192.0, 16384.0)
+        ), patch.object(eng.system_monitor._os, "read_disk_free_gb", return_value=(50.0, 35.0)):
+            s_rec = eng.run_once(force_internet_probe=True, persist_report=False)
+            sys_rec = s_rec["cards"]["system"]
+            assert sys_rec["status"] == "HEALTHY", sys_rec
+            ev_names = {e.get("event") for e in sys_rec["history"]}
+            assert "internet_recovered" in ev_names and "browser_recovered" in ev_names
+            assert any(mod == "system" and st == "HEALTHY" and "RECOVERED" in msg for mod, st, msg in alerts)
+
+
+def test_self_audit_trade_missing_tpsl_duplicate_mismatch_and_manual_preservation() -> None:
+    """Self-Audit Trade monitor: missing TP/SL, duplicate orders, journal mismatch, recovery, manual read-only."""
+    from journal import LearningJournal
+    from self_audit import SelfAuditEngine
+
+    class _FakeTerminal:
+        is_live_terminal = True
+        last_browser_connected = True
+        last_positions_readable = True
+        last_positions_error = None
+        close_calls = 0
+
+        def close_position(self, *_a, **_kw) -> None:
+            self.close_calls += 1
+
+    class _FakeEngine:
+        active_trade = None
+        manual_trades: list[dict[str, Any]] = []
+        _tele = {
+            "exec_failures_count": 0,
+            "last_exec_error": "",
+            "duplicate_attempts": 0,
+            "tp_sl_missing_count": 0,
+            "last_slippage": None,
+            "broker_unverified_halt": False,
+        }
+
+        def trade_telemetry_snapshot(self) -> dict[str, Any]:
+            return dict(self._tele)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["risk"]["max_open_positions"] = 1
+        lj = LearningJournal(root / "learning.json")
+        term = _FakeTerminal()
+        eng_mock = _FakeEngine()
+        ctx_positions: list[dict[str, Any]] = [
+            {"id": "M1", "side": "buy", "volume": 0.01, "has_tp": False, "has_sl": True},
+        ]
+        eng_mock.manual_trades = [{"id": "M1", "side": "buy"}]
+        sa = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            terminal=term,
+            trade_engine=eng_mock,
+            learning_journal=lj,
+            internet_probe_fn=lambda: True,
+            context_provider=lambda: {"open_positions": ctx_positions, "spread": 0.20, "agent_running": True},
+        )
+
+        # 1) Missing TP/SL + manual position never modified/closed
+        s_miss = sa.run_once(persist_report=False)
+        tc = s_miss["cards"]["trade"]
+        assert tc["status"] == "CRITICAL", tc
+        assert tc["diagnostics"]["missing_tp_sl_count"] >= 1
+        assert term.close_calls == 0
+
+        # 2) Duplicate live orders + blocked duplicate attempt
+        eng_mock._tele["duplicate_attempts"] = 1
+        ctx_positions[:] = [
+            {"id": "A1", "side": "buy", "volume": 0.01, "has_tp": True, "has_sl": True},
+            {"id": "A2", "side": "buy", "volume": 0.01, "has_tp": True, "has_sl": True},
+        ]
+        s_dup = sa.run_once(persist_report=False)
+        t_dup = s_dup["cards"]["trade"]
+        assert t_dup["status"] == "CRITICAL", t_dup
+        assert t_dup["diagnostics"]["duplicate_live_orders"] is True
+        assert t_dup["diagnostics"]["duplicate_attempts_blocked"] == 1
+
+        # 3) Local-vs-broker discrepancy followed by recovery
+        ctx_positions[:] = []
+        eng_mock.active_trade = Trade(
+            side="buy",
+            entry=3650.0,
+            tp=3665.0,
+            sl=3645.0,
+            volume=0.01,
+            opened_at="12:00:00",
+        )
+        s_mis = sa.run_once(persist_report=False)
+        assert s_mis["cards"]["trade"]["status"] == "CRITICAL"
+        assert s_mis["cards"]["trade"]["diagnostics"]["unreconciled_open"] is True
+
+        # Clean reconciled recovery
+        eng_mock.active_trade = None
+        eng_mock.manual_trades = []
+        eng_mock._tele["duplicate_attempts"] = 0
+        s_ok = sa.run_once(persist_report=False)
+        assert s_ok["cards"]["trade"]["status"] == "HEALTHY", s_ok["cards"]["trade"]
+        assert any(e.get("event") in ("trade_reconciliation_recovered", "trade_health_recovered") for e in s_ok["cards"]["trade"]["history"])
+        assert term.close_calls == 0
+
+
+def test_self_audit_risk_corruption_save_fail_account_switch_and_veto() -> None:
+    """Self-Audit Risk monitor: corrupt JSON file, save failure blocking entries, account switch, UNKNOWN block."""
+    from risk_gate import RiskGate
+    from self_audit import SelfAuditEngine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["risk"]["daily_loss_limit_usd"] = 50.0
+
+        # 1) Corrupt risk state file
+        bad_state = root / "risk_state_ACC1.json"
+        bad_state.write_text("{corrupt_json", encoding="utf-8")
+        gate_bad = RiskGate(cfg, project_root=root, state_file=bad_state)
+        gate_bad.switch_account("ACC1")
+        # Reload corrupt file cleanly for ACC1
+        (root / "risk_state_ACC1.json").write_text("{corrupt_json", encoding="utf-8")
+        gate_bad = RiskGate(cfg, project_root=root, state_file=bad_state)
+        sa_bad = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            risk_gate=gate_bad,
+            internet_probe_fn=lambda: True,
+            context_provider=lambda: {"account_id": "ACC1", "account_verified": True, "open_positions": []},
+        )
+        sb = sa_bad.run_once(persist_report=False)
+        assert sb["cards"]["risk"]["status"] == "CRITICAL", sb["cards"]["risk"]
+        assert sb["cards"]["risk"]["diagnostics"]["corrupt_state"] is True
+        assert sa_bad.should_block_risk_entries()[0] is True
+
+        # 2) Failed risk-state persistence blocks RiskGate entries and flags Self-Audit CRITICAL
+        gate = RiskGate(cfg, project_root=root, state_file=root / "risk_state_ACC2.json")
+        ctx = {"account_id": "ACC2", "account_verified": True, "open_positions": [], "cfg_err": None}
+        sa = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            risk_gate=gate,
+            internet_probe_fn=lambda: True,
+            context_provider=lambda: {
+                "account_id": ctx["account_id"],
+                "account_verified": ctx["account_verified"],
+                "open_positions": ctx["open_positions"],
+                "config_error": ctx["cfg_err"],
+            },
+        )
+        with patch.object(Path, "write_text", side_effect=PermissionError("disk read-only")):
+            gate.record_closed_trade(
+                side="buy",
+                entry=3650.0,
+                close_price=3645.0,
+                volume=0.01,
+                result="sl",
+                explicit_pnl_usd=-5.0,
+                balance=995.0,
+                equity=995.0,
+            )
+            veto = gate.evaluate_entry(0.01, [], balance=995.0, equity=995.0)
+            assert not veto.allowed and veto.reason_code == "risk_save_failed", veto
+            s_save = sa.run_once(persist_report=False)
+            assert s_save["cards"]["risk"]["status"] == "CRITICAL", s_save["cards"]["risk"]
+            assert "persistence failed" in " ".join(s_save["cards"]["risk"]["warnings"]).lower()
+            assert sa.should_block_risk_entries()[0] is True
+
+        # Recover save error + test account switch tracking
+        gate.record_closed_trade(
+            side="buy",
+            entry=3650.0,
+            close_price=3660.0,
+            volume=0.01,
+            result="tp",
+            explicit_pnl_usd=10.0,
+            balance=1005.0,
+            equity=1005.0,
+        )
+        assert gate.last_save_error is None
+        gate.switch_account("ACC3")
+        ctx["account_id"] = "ACC3"
+        s_sw = sa.run_once(persist_report=False)
+        assert s_sw["cards"]["risk"]["status"] == "HEALTHY", s_sw["cards"]["risk"]
+        assert any(e.get("event") == "account_switched" for e in s_sw["cards"]["risk"]["history"])
+
+        # 3) UNKNOWN account identity alerts CRITICAL
+        ctx["account_id"] = "UNKNOWN"
+        ctx["account_verified"] = False
+        s_unk = sa.run_once(persist_report=False)
+        assert s_unk["cards"]["risk"]["status"] == "CRITICAL", s_unk["cards"]["risk"]
+        assert "unknown" in " ".join(s_unk["cards"]["risk"]["warnings"]).lower()
+
+
+def test_self_audit_persistence_dedup_alerts_and_dashboard_ui() -> None:
+    """Self-Audit reports, alert deduplication, monitoring-only guarantee, and 4-card RiskPanel Dashboard."""
+    import json
+    import tkinter as tk
+    from risk_panel import RiskPanel
+    from self_audit import SelfAuditEngine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _base_config()
+        cfg["self_audit"]["alert_cooldown_seconds"] = 300.0
+        state = AgentState(cfg)
+        j = Journal(root / "sa_journal.jsonl")
+        alerts: list[tuple[str, str, str]] = []
+        sa = SelfAuditEngine(
+            cfg,
+            project_root=root,
+            state=state,
+            journal=j,
+            internet_probe_fn=lambda: False,
+            on_alert=lambda mod, st, msg: alerts.append((mod, st, msg)),
+        )
+        snap = sa.run_once(force_internet_probe=True, persist_report=True)
+        # Immediate repeat with identical CRITICAL warning must be deduplicated
+        sa.run_once(persist_report=True)
+        sys_alerts = [a for a in alerts if a[0] == "system"]
+        assert len(sys_alerts) == 1, f"Duplicate critical alert fired: {sys_alerts}"
+
+        # Daily summary JSON + JSONL history files written cleanly
+        day_str = datetime.now().strftime("%Y-%m-%d")
+        rep = root / "audit_reports" / f"self_audit_{day_str}.json"
+        hist = root / "audit_history.jsonl"
+        assert rep.exists() and hist.exists()
+        payload = json.loads(rep.read_text(encoding="utf-8"))
+        assert payload["checks_today"] == 2 and set(payload["latest_cards"].keys()) == {"ai", "system", "trade", "risk"}
+
+        # Tkinter 4-card Self-Audit Dashboard verification (headless-safe)
+        try:
+            panel = RiskPanel(
+                cfg,
+                state,
+                on_start=lambda: None,
+                on_kill=lambda: None,
+                auto_start=False,
+                get_audit_snapshot=sa.get_snapshot,
+                on_audit_refresh=lambda: sa.run_once(persist_report=False),
+                on_audit_save_report=lambda: sa.save_daily_report(snap),
+            )
+        except tk.TclError:
+            return
+        try:
+            panel.open_audit_dashboard()
+            assert panel._audit_win is not None and panel._audit_win.winfo_exists()
+            assert set(panel._audit_card_widgets.keys()) == {"ai", "system", "trade", "risk"}
+            assert panel._audit_card_widgets["system"]["badge"].cget("text") == "CRITICAL"
+            diag_txt = panel._audit_card_widgets["system"]["diag_lbl"].cget("text")
+            assert "Internet Link" in diag_txt and "OFFLINE" in diag_txt
+            assert panel.on_audit_save_report is not None and panel.on_audit_save_report() is not None
+            panel.close_audit_dashboard()
+            assert panel._audit_win is None
+        finally:
+            try:
+                panel.root.destroy()
+            except Exception:
+                pass
+
+
 def main() -> int:
     tests = [obj for name, obj in sorted(globals().items()) if name.startswith("test_") and callable(obj)]
     passed = 0

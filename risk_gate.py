@@ -99,6 +99,12 @@ class RiskGate:
         self.drawdown_locked: bool = False
         self.consec_loss_locked: bool = False
         self.corrupt_state_locked: bool = False
+        self.last_load_error: str | None = None
+        self.last_save_error: str | None = None
+        self.save_error_count: int = 0
+        self.last_saved_at: str = ""
+        self.account_switch_count: int = 0
+        self.last_account_switch_at: str = ""
         self.lock_reason: str = ""
         self.locked_at: str = ""
         self.consec_lock_day: str = ""
@@ -164,6 +170,7 @@ class RiskGate:
         except Exception as exc:
             # Fail-Safe: corrupt risk_state.json MUST pause trading until manual Reset!
             self.corrupt_state_locked = True
+            self.last_load_error = f"{self.state_path.name}: {type(exc).__name__}: {exc}"
             self.lock_reason = f"Corrupt risk state file ({self.state_path.name}: {type(exc).__name__}) - Reset required"
             self.locked_at = self._now_local().isoformat(timespec="seconds")
             print(f"[RiskGate ALERT] {self.lock_reason}")
@@ -190,8 +197,12 @@ class RiskGate:
                 "consec_lock_day": self.consec_lock_day,
             }
             self.state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+            self.last_save_error = None
+            self.last_saved_at = self._now_local().isoformat(timespec="seconds")
+        except Exception as exc:
+            self.last_save_error = f"{type(exc).__name__}: {exc}"
+            self.save_error_count += 1
+            print(f"[RiskGate ALERT] Failed saving risk state ({self.state_path}): {self.last_save_error}")
 
     def update_limits(self, **kwargs: Any) -> None:
         """Updates configurable risk limits live (from panel or config)."""
@@ -257,6 +268,10 @@ class RiskGate:
             self.drawdown_locked = False
             self.consec_loss_locked = False
             self.corrupt_state_locked = False
+            self.last_load_error = None
+            self.last_save_error = None
+            self.account_switch_count += 1
+            self.last_account_switch_at = self._now_local().isoformat(timespec="seconds")
             self.lock_reason = ""
             self.locked_at = ""
             self.consec_lock_day = ""
@@ -530,6 +545,7 @@ class RiskGate:
             self.drawdown_locked = False
             self.consec_loss_locked = False
             self.corrupt_state_locked = False
+            self.last_load_error = None
             self.balance_unknown_alert = False
             self.lock_reason = ""
             self.locked_at = ""
@@ -619,6 +635,22 @@ class RiskGate:
                 "max_open_positions": self.max_open_positions,
                 "max_total_exposure_lots": self.max_total_exposure_lots,
                 "rr_ratio": eff_rr,
+                "account_id": self.account_id,
+                "state_file": str(self.state_path) if self.state_path is not None else "",
+                "current_day": self.current_day,
+                "daily_reset_timezone": self.daily_reset_timezone,
+                "daily_reset_hour": self.daily_reset_hour,
+                "last_load_error": self.last_load_error,
+                "last_save_error": self.last_save_error,
+                "save_error_count": self.save_error_count,
+                "last_saved_at": self.last_saved_at,
+                "account_switch_count": self.account_switch_count,
+                "last_account_switch_at": self.last_account_switch_at,
+                "risk_state_verified": bool(
+                    not self.corrupt_state_locked
+                    and self.last_save_error is None
+                    and self.daily_loss_limit_usd is not None
+                ),
                 "summary": summary,
             }
 
@@ -654,6 +686,12 @@ class RiskGate:
                     False,
                     "corrupt_state_lock",
                     f"Corrupt risk state ({self.lock_reason}). Press Reset to resume.",
+                )
+            if self.last_save_error is not None:
+                return RiskVerdict(
+                    False,
+                    "risk_save_failed",
+                    f"Risk state persistence failed ({self.last_save_error}). Verify disk/permissions.",
                 )
             if self.drawdown_locked:
                 return RiskVerdict(

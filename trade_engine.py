@@ -130,6 +130,14 @@ class TradeEngine:
         self.active_trade: Trade | None = None
         self.manual_trades: list[dict[str, Any]] = []
         self._last_known_balance: float | None = None
+        self._tele_lock = threading.Lock()
+        self._exec_failures_count: int = 0
+        self._last_exec_error: str = ""
+        self._last_exec_error_at: str = ""
+        self._duplicate_attempts: int = 0
+        self._last_slippage: float | None = None
+        self._last_tp_sl_missing: bool = False
+        self._tp_sl_missing_count: int = 0
 
     def _fail(
         self,
@@ -140,9 +148,29 @@ class TradeEngine:
         event: str = "skip",
         **fields: Any,
     ) -> None:
+        with self._tele_lock:
+            if reason in ("volume_failed", "click_failed", "entry_unconfirmed", "tp_sl_failed"):
+                self._exec_failures_count += 1
+                self._last_exec_error = f"{reason}: {status_msg}"
+                self._last_exec_error_at = datetime.now().isoformat(timespec="seconds")
+            elif reason in ("duplicate_active_trade", "duplicate_open_position", "duplicate_signal_cooldown"):
+                self._duplicate_attempts += 1
         self.state.set_status(status_msg)
         self.voice.say(voice_msg)
         self.journal.record(event, reason=reason, **fields)
+
+    def trade_telemetry_snapshot(self) -> dict[str, Any]:
+        """Thread-safe execution & reconciliation telemetry for TradeHealthMonitor."""
+        with self._tele_lock:
+            return {
+                "exec_failures_count": self._exec_failures_count,
+                "last_exec_error": self._last_exec_error,
+                "last_exec_error_at": self._last_exec_error_at,
+                "duplicate_attempts": self._duplicate_attempts,
+                "last_slippage": self._last_slippage,
+                "tp_sl_missing_count": self._tp_sl_missing_count,
+                "broker_unverified_halt": self.broker_unverified_halt,
+            }
 
     def _wait_for_entry(self, side: str, timeout_s: float = 10.0) -> float | None:
         """Positions list se gold range (1000..10000) mein asal entry price dhoondhta hai."""
@@ -367,6 +395,7 @@ class TradeEngine:
         ai_confidence: int | None = None,
         news_status: str | None = None,
         spread_at_entry: float | None = None,
+        expected_price: float | None = None,
     ) -> Trade | None:
         """4 steps mein trade kholta hai: Guards -> Volume -> Click -> Entry tasdeeq -> TP/SL."""
         with self._order_lock:
@@ -388,6 +417,8 @@ class TradeEngine:
             else:
                 live_positions = self.terminal.get_open_positions() if live_mode else []
             if live_mode and live_positions:
+                with self._tele_lock:
+                    self._duplicate_attempts += 1
                 self.state.set_status("Duplicate prevented: position already open on Exness.")
                 self.journal.record("skip", reason="duplicate_open_position", side=side, open_count=len(live_positions))
                 return None
@@ -399,6 +430,8 @@ class TradeEngine:
             )
             now_mono = time.monotonic()
             if self._last_click_sig == sig and (now_mono - self._last_click_mono) < self.duplicate_cooldown_s:
+                with self._tele_lock:
+                    self._duplicate_attempts += 1
                 self.journal.record("skip", reason="duplicate_signal_cooldown", side=side)
                 return None
 
@@ -526,6 +559,11 @@ class TradeEngine:
                     return None
 
                 self.state.set_status("DANGER: Trade is open without TP/SL!", is_alert=True)
+                with self._tele_lock:
+                    self._exec_failures_count += 1
+                    self._tp_sl_missing_count += 1
+                    self._last_exec_error = "tp_sl_failed: Trade open without TP/SL"
+                    self._last_exec_error_at = datetime.now().isoformat(timespec="seconds")
                 self.voice.say("Danger! Trade is open without TP and SL. Please close it manually.")
                 self.state.set_trade_info(f"DANGER {side.upper()} {format_lot(lots)} @ {entry:.2f} (No TP/SL)")
                 t_unprot = Trade(
@@ -582,6 +620,11 @@ class TradeEngine:
                 learning_id=learn_id,
             )
             self.active_trade = trade
+            with self._tele_lock:
+                if expected_price is not None:
+                    self._last_slippage = round(abs(float(entry) - float(expected_price)), 3)
+                elif spread_at_entry is not None:
+                    self._last_slippage = round(float(spread_at_entry), 3)
             verified = self._verify_opened_trade_in_panel(trade, self._last_entry_positions)
             if self.risk_gate is not None:
                 self._sync_risk_state_to_panel()

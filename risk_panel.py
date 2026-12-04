@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import queue
 import re
+import threading
 import tkinter as tk
 from typing import Any, Callable
 
@@ -56,6 +57,9 @@ class RiskPanel:
         config_path: str | Path | None = None,
         on_risk_reset: Callable[[], Any] | None = None,
         on_risk_limits_save: Callable[[dict[str, Any]], Any] | None = None,
+        get_audit_snapshot: Callable[[], dict[str, Any]] | None = None,
+        on_audit_refresh: Callable[[], dict[str, Any]] | None = None,
+        on_audit_save_report: Callable[[], Path | None] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -78,6 +82,9 @@ class RiskPanel:
         self.config_path = Path(config_path).resolve() if config_path is not None else None
         self.on_risk_reset = on_risk_reset
         self.on_risk_limits_save = on_risk_limits_save
+        self.get_audit_snapshot = get_audit_snapshot
+        self.on_audit_refresh = on_audit_refresh
+        self.on_audit_save_report = on_audit_save_report
 
         self.agent_name = str(config.get("agent_name", "Qamar AI agent FX"))
         self.hotkey = str(config.get("safety", {}).get("kill_switch_hotkey", "ctrl+shift+x"))
@@ -88,6 +95,11 @@ class RiskPanel:
         self._ai_win: tk.Toplevel | None = None
         self._risk_win: tk.Toplevel | None = None
         self._risk_vars: dict[str, tk.StringVar] = {}
+        self._audit_win: tk.Toplevel | None = None
+        self._audit_card_widgets: dict[str, dict[str, Any]] = {}
+        self._audit_header_lbl: tk.Label | None = None
+        self._audit_overall_lbl: tk.Label | None = None
+        self._audit_footer_lbl: tk.Label | None = None
         self._chat_win: tk.Toplevel | None = None
         self._chat_text_widget: tk.Text | None = None
         self._chat_entry_var: tk.StringVar | None = None
@@ -135,6 +147,8 @@ class RiskPanel:
         self._start_btn_ids: dict[str, Any] = {}
         self._kill_btn_ids: dict[str, Any] = {}
         self._reset_btn_ids: dict[str, Any] = {}
+        self._audit_btn_ids: dict[str, Any] = {}
+        self._audit_pills: dict[str, dict[str, Any]] = {}
         self._status_pill: int = 0
         self._risk_pill: int = 0
 
@@ -142,6 +156,7 @@ class RiskPanel:
         self._draw_header()
         self._draw_risk_card()
         self._draw_options_card()
+        self._draw_audit_strip()
         self._draw_action_buttons()
         self._draw_footer_card()
 
@@ -169,14 +184,15 @@ class RiskPanel:
         m = self.root
         s = self._sprites
         s["backdrop"] = make_backdrop_image(self.WIDTH, self.HEIGHT, master=m)
-        s["card_hdr"] = make_glass_card_image(394, 72, radius=20.0, master=m)
-        s["card_risk"] = make_glass_card_image(394, 184, radius=20.0, master=m)
-        s["card_ctrl"] = make_glass_card_image(394, 204, radius=20.0, master=m)
-        s["card_foot"] = make_glass_card_image(394, 168, radius=20.0, master=m)
+        s["card_hdr"] = make_glass_card_image(394, 66, radius=18.0, master=m)
+        s["card_risk"] = make_glass_card_image(394, 172, radius=18.0, master=m)
+        s["card_ctrl"] = make_glass_card_image(394, 190, radius=18.0, master=m)
+        s["card_audit"] = make_glass_card_image(394, 44, radius=14.0, master=m)
+        s["card_foot"] = make_glass_card_image(394, 172, radius=18.0, master=m)
 
-        s["row_gold"] = make_glass_row_image(368, 34, radius=13.0, variant="gold", master=m)
-        s["row_ice"] = make_glass_row_image(368, 34, radius=13.0, variant="ice", master=m)
-        s["row_hover"] = make_glass_row_image(368, 34, radius=13.0, variant="hover", master=m)
+        s["row_gold"] = make_glass_row_image(368, 30, radius=11.0, variant="gold", master=m)
+        s["row_ice"] = make_glass_row_image(368, 30, radius=11.0, variant="ice", master=m)
+        s["row_hover"] = make_glass_row_image(368, 30, radius=11.0, variant="hover", master=m)
 
         s["sub_status"] = make_glass_row_image(368, 38, radius=13.0, variant="ice", master=m)
         s["sub_status_alert"] = make_glass_row_image(368, 38, radius=13.0, variant="alert", master=m)
@@ -184,19 +200,19 @@ class RiskPanel:
         s["sub_risk"] = make_glass_row_image(294, 28, radius=11.0, variant="ice", master=m)
         s["sub_risk_alert"] = make_glass_row_image(294, 28, radius=11.0, variant="alert", master=m)
 
-        s["orb_on"] = make_radio_orb_image(24, selected=True, master=m)
-        s["orb_off"] = make_radio_orb_image(24, selected=False, master=m)
-        s["sw_on"] = make_switch_track_image(50, 24, on=True, master=m)
-        s["sw_off"] = make_switch_track_image(50, 24, on=False, master=m)
-        s["sw_knob"] = make_switch_knob_image(20, master=m)
+        s["orb_on"] = make_radio_orb_image(22, selected=True, master=m)
+        s["orb_off"] = make_radio_orb_image(22, selected=False, master=m)
+        s["sw_on"] = make_switch_track_image(50, 22, on=True, master=m)
+        s["sw_off"] = make_switch_track_image(50, 22, on=False, master=m)
+        s["sw_knob"] = make_switch_knob_image(18, master=m)
 
-        s["btn_start"] = make_gel_button_image(190, 54, theme="green", hover=False, master=m)
-        s["btn_start_h"] = make_gel_button_image(190, 54, theme="green", hover=True, master=m)
-        s["btn_start_p"] = make_gel_button_image(190, 54, theme="green", pressed=True, master=m)
-        s["btn_run"] = make_gel_button_image(190, 54, theme="green_soft", hover=False, master=m)
-        s["btn_kill"] = make_gel_button_image(190, 54, theme="red", hover=False, master=m)
-        s["btn_kill_h"] = make_gel_button_image(190, 54, theme="red", hover=True, master=m)
-        s["btn_kill_p"] = make_gel_button_image(190, 54, theme="red", pressed=True, master=m)
+        s["btn_start"] = make_gel_button_image(190, 50, theme="green", hover=False, master=m)
+        s["btn_start_h"] = make_gel_button_image(190, 50, theme="green", hover=True, master=m)
+        s["btn_start_p"] = make_gel_button_image(190, 50, theme="green", pressed=True, master=m)
+        s["btn_run"] = make_gel_button_image(190, 50, theme="green_soft", hover=False, master=m)
+        s["btn_kill"] = make_gel_button_image(190, 50, theme="red", hover=False, master=m)
+        s["btn_kill_h"] = make_gel_button_image(190, 50, theme="red", hover=True, master=m)
+        s["btn_kill_p"] = make_gel_button_image(190, 50, theme="red", pressed=True, master=m)
         s["btn_chat_off"] = make_gel_button_image(88, 36, theme="chat_off", hover=False, master=m)
         s["btn_chat_off_h"] = make_gel_button_image(88, 36, theme="chat_off", hover=True, master=m)
         s["btn_chat_on"] = make_gel_button_image(88, 36, theme="chat_on", hover=False, master=m)
@@ -215,6 +231,8 @@ class RiskPanel:
         s["btn_reset_h"] = make_gel_button_image(68, 28, theme="aqua", hover=True, master=m)
         s["btn_reset_hot"] = make_gel_button_image(68, 28, theme="green", hover=False, master=m)
         s["btn_reset_hot_h"] = make_gel_button_image(68, 28, theme="green", hover=True, master=m)
+        s["btn_aqua_audit"] = make_gel_button_image(70, 26, theme="aqua", hover=False, master=m)
+        s["btn_aqua_audit_h"] = make_gel_button_image(70, 26, theme="aqua", hover=True, master=m)
 
     def _load_icon(self) -> None:
         self._icon_img = None
@@ -236,33 +254,33 @@ class RiskPanel:
 
     def _draw_header(self) -> None:
         c = self.canvas
-        c.create_image(210, 48, image=self._sprites["card_hdr"])
+        c.create_image(210, 41, image=self._sprites["card_hdr"])
 
         # Crisp circular glowing Qamar emblem (Lanczos-scaled to avoid jagged subsample)
-        self._badge_img = make_logo_badge_image(PROJECT_ROOT / "logo.png", size=48, master=self.root)
+        self._badge_img = make_logo_badge_image(PROJECT_ROOT / "logo.png", size=44, master=self.root)
         if self._badge_img is not None:
-            c.create_image(47, 48, image=self._badge_img)
+            c.create_image(47, 41, image=self._badge_img)
         elif self._icon_img is not None:
             try:
                 self._badge_img = self._icon_img.subsample(5, 5)
-                c.create_image(47, 48, image=self._badge_img)
+                c.create_image(47, 41, image=self._badge_img)
             except Exception:
-                self._draw_gold_badge(47, 48)
+                self._draw_gold_badge(47, 41)
         else:
-            self._draw_gold_badge(47, 48)
+            self._draw_gold_badge(47, 41)
 
         c.create_text(
-            78, 37, anchor="w", text=self.agent_name,
+            78, 31, anchor="w", text=self.agent_name,
             font=("Segoe UI", 12, "bold"), fill="#0f172a",
         )
         symbol = self.config.get("terminal", {}).get("symbol", "XAU/USD")
         c.create_text(
-            78, 59, anchor="w", text=f"{symbol} \u2022 Exness Web Terminal",
+            78, 52, anchor="w", text=f"{symbol} \u2022 Exness Web Terminal",
             font=("Segoe UI", 8, "bold"), fill="#334155",
         )
 
         # Muse-style single-tap Mic/Call icon right beside Chat pill
-        mx, my = 285, 48
+        mx, my = 285, 41
         m_bg = c.create_image(mx, my, image=self._sprites["btn_mic_off"], tags=("btn_call_mic",))
         m_head = c.create_oval(mx - 4, my - 8, mx + 4, my, fill="#1e3a8a", outline="", tags=("btn_call_mic",))
         m_arc = c.create_arc(mx - 7, my - 4, mx + 7, my + 5, start=180, extent=180, style=tk.ARC, outline="#1e3a8a", width=1.8, tags=("btn_call_mic",))
@@ -274,10 +292,10 @@ class RiskPanel:
         c.tag_bind("btn_call_mic", "<Leave>", lambda _e: self._set_hover(None))
 
         # Glowing 3D Chat pill replacing static LIVE pill
-        c_bg = c.create_image(352, 48, image=self._sprites["btn_chat_off"], tags=("btn_chat",))
-        c_dot = c.create_oval(320, 42, 331, 54, fill="#16a34a", outline="#bbf7d0", width=1.2, tags=("btn_chat",))
+        c_bg = c.create_image(352, 41, image=self._sprites["btn_chat_off"], tags=("btn_chat",))
+        c_dot = c.create_oval(320, 35, 331, 47, fill="#16a34a", outline="#bbf7d0", width=1.2, tags=("btn_chat",))
         c_lbl = c.create_text(
-            362, 48, anchor="center", text="\U0001F4AC Chat",
+            362, 41, anchor="center", text="\U0001F4AC Chat",
             font=("Segoe UI", 10, "bold"), fill="#065f46", tags=("btn_chat",),
         )
         self._chat_btn_ids = {"rim": c_bg, "bg": c_bg, "dot": c_dot, "lbl": c_lbl}
@@ -292,12 +310,12 @@ class RiskPanel:
 
     def _draw_risk_card(self) -> None:
         c = self.canvas
-        c.create_image(210, 184, image=self._sprites["card_risk"])
-        c.create_text(30, 111, anchor="w", text="RISK LEVEL", font=("Segoe UI", 9, "bold"), fill="#1d4ed8")
-        c.create_text(self.WIDTH - 30, 111, anchor="e", text="Applies to next trade", font=("Segoe UI", 9, "bold"), fill="#d97706")
+        c.create_image(210, 164, image=self._sprites["card_risk"])
+        c.create_text(30, 96, anchor="w", text="RISK LEVEL", font=("Segoe UI", 9, "bold"), fill="#1d4ed8")
+        c.create_text(self.WIDTH - 30, 96, anchor="e", text="Applies to next trade", font=("Segoe UI", 9, "bold"), fill="#d97706")
 
-        cy = 144
-        step_y = 37
+        cy = 124
+        step_y = 34
         for level, lot in self.state.lots_map().items():
             tag = f"risk_{level}"
             bg = c.create_image(210, cy, image=self._sprites["row_ice"], tags=(tag,))
@@ -317,16 +335,16 @@ class RiskPanel:
 
     def _draw_options_card(self) -> None:
         c = self.canvas
-        c.create_image(210, 387, image=self._sprites["card_ctrl"])
-        c.create_text(30, 307, anchor="w", text="CONTROLS", font=("Segoe UI", 9, "bold"), fill="#1d4ed8")
+        c.create_image(210, 349, image=self._sprites["card_ctrl"])
+        c.create_text(30, 272, anchor="w", text="CONTROLS", font=("Segoe UI", 9, "bold"), fill="#1d4ed8")
 
-        rc_bg = c.create_image(211, 307, image=self._sprites["btn_aqua_risk"], tags=("btn_risk_cfg",))
+        rc_bg = c.create_image(211, 272, image=self._sprites["btn_aqua_risk"], tags=("btn_risk_cfg",))
         c.create_polygon(
-            188, 301, 198, 301, 198, 308, 193, 313, 188, 308,
+            188, 266, 198, 266, 198, 273, 193, 278, 188, 273,
             fill="#93c5fd", outline="#1d4ed8", width=1.3, tags=("btn_risk_cfg",),
         )
         rc_txt = c.create_text(
-            220, 307, text="Risk",
+            220, 272, text="Risk",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_risk_cfg",),
         )
         self._risk_cfg_btn_ids = {"bg": rc_bg, "txt": rc_txt}
@@ -334,13 +352,12 @@ class RiskPanel:
         c.tag_bind("btn_risk_cfg", "<Enter>", lambda _e: self._set_hover("btn_risk_cfg"))
         c.tag_bind("btn_risk_cfg", "<Leave>", lambda _e: self._set_hover(None))
 
-        ak_bg = c.create_image(285, 307, image=self._sprites["btn_aqua_key"], tags=("btn_ai_key",))
-        # Crisp sapphire key glyph beside "AI Key" text (keeps exact itemcget == "AI Key")
-        c.create_oval(252, 304, 259, 311, fill="#93c5fd", outline="#1d4ed8", width=1.4, tags=("btn_ai_key",))
-        c.create_line(259, 307, 267, 307, fill="#1d4ed8", width=1.8, tags=("btn_ai_key",))
-        c.create_line(264, 307, 264, 311, fill="#1d4ed8", width=1.5, tags=("btn_ai_key",))
+        ak_bg = c.create_image(285, 272, image=self._sprites["btn_aqua_key"], tags=("btn_ai_key",))
+        c.create_oval(252, 269, 259, 276, fill="#93c5fd", outline="#1d4ed8", width=1.4, tags=("btn_ai_key",))
+        c.create_line(259, 272, 267, 272, fill="#1d4ed8", width=1.8, tags=("btn_ai_key",))
+        c.create_line(264, 272, 264, 276, fill="#1d4ed8", width=1.5, tags=("btn_ai_key",))
         ak_txt = c.create_text(
-            294, 307, text="AI Key",
+            294, 272, text="AI Key",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_ai_key",),
         )
         self._ai_key_btn_ids = {"bg": ak_bg, "txt": ak_txt}
@@ -348,9 +365,9 @@ class RiskPanel:
         c.tag_bind("btn_ai_key", "<Enter>", lambda _e: self._set_hover("btn_ai_key"))
         c.tag_bind("btn_ai_key", "<Leave>", lambda _e: self._set_hover(None))
 
-        g_bg = c.create_image(362, 307, image=self._sprites["btn_aqua_guide"], tags=("btn_guide",))
+        g_bg = c.create_image(362, 272, image=self._sprites["btn_aqua_guide"], tags=("btn_guide",))
         g_txt = c.create_text(
-            362, 307, text="? Guide",
+            362, 272, text="? Guide",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_guide",),
         )
         self._guide_btn_ids = {"bg": g_bg, "txt": g_txt}
@@ -359,31 +376,31 @@ class RiskPanel:
         c.tag_bind("btn_guide", "<Leave>", lambda _e: self._set_hover(None))
 
         self._voice_switch = self._create_switch_row(
-            y=325,
+            y=291,
             tag="opt_voice",
             title="Voice (Live Call)",
             handler=lambda _e: self.toggle_voice(),
         )
         self._advisor_voice_switch = self._create_switch_row(
-            y=356,
+            y=320,
             tag="opt_adv_voice",
             title="Advisor Voice",
             handler=lambda _e: self.toggle_advisor_voice(),
         )
         self._mic_switch = self._create_switch_row(
-            y=387,
+            y=349,
             tag="opt_mic",
             title="Mic (Input)",
             handler=lambda _e: self.toggle_mic(),
         )
         self._news_switch = self._create_switch_row(
-            y=418,
+            y=378,
             tag="opt_news",
             title="News Filter (USD High -15/+30m)",
             handler=lambda _e: self.toggle_news(),
         )
         self._ai_switch = self._create_switch_row(
-            y=449,
+            y=407,
             tag="opt_ai",
             title="Qamar AI Advisor",
             handler=lambda _e: self.toggle_ai(),
@@ -391,22 +408,44 @@ class RiskPanel:
 
     def _create_switch_row(self, *, y: float, tag: str, title: str, handler: Callable[[Any], None]) -> dict[str, Any]:
         c = self.canvas
-        c.create_line(28, y + 29, self.WIDTH - 28, y + 29, fill="#c7dcf6", width=1.0)
-        c.create_rectangle(26, y, self.WIDTH - 26, y + 28, fill="", outline="", tags=(tag,))
-        c.create_text(34, y + 14, anchor="w", text=title, font=("Segoe UI", 10, "bold"), fill="#0f172a", tags=(tag,))
+        c.create_line(28, y + 27, self.WIDTH - 28, y + 27, fill="#c7dcf6", width=1.0)
+        c.create_rectangle(26, y, self.WIDTH - 26, y + 26, fill="", outline="", tags=(tag,))
+        c.create_text(34, y + 13, anchor="w", text=title, font=("Segoe UI", 10, "bold"), fill="#0f172a", tags=(tag,))
         sx1, sx2 = self.WIDTH - 80, self.WIDTH - 30
         cx_tr = (sx1 + sx2) / 2.0
-        cy = y + 14.0
+        cy = y + 13.0
         track = c.create_image(cx_tr, cy, image=self._sprites["sw_off"], tags=(tag,))
-        knob = c.create_image(sx1 + 12.0, cy, image=self._sprites["sw_knob"], tags=(tag,))
+        knob = c.create_image(sx1 + 11.0, cy, image=self._sprites["sw_knob"], tags=(tag,))
         c.tag_bind(tag, "<Button-1>", handler)
         c.tag_bind(tag, "<Enter>", lambda _e, t=tag: self._set_hover(t))
         c.tag_bind(tag, "<Leave>", lambda _e: self._set_hover(None))
-        return {"track_rim": track, "track": track, "knob": knob, "x1": sx1, "y1": y + 2, "x2": sx2, "y2": y + 26, "cy": cy}
+        return {"track_rim": track, "track": track, "knob": knob, "x1": sx1, "y1": y + 1, "x2": sx2, "y2": y + 25, "cy": cy}
+
+    def _draw_audit_strip(self) -> None:
+        c = self.canvas
+        y = 470
+        c.create_image(210, y, image=self._sprites["card_audit"])
+        c.create_text(30, y, anchor="w", text="AUDIT", font=("Segoe UI", 8, "bold"), fill="#1d4ed8")
+        mods = [("ai", "AI", 94), ("system", "SYS", 152), ("trade", "TRD", 214), ("risk", "RSK", 276)]
+        for key, lbl, x in mods:
+            tag = f"audit_pill_{key}"
+            dot = c.create_oval(x - 16, y - 5, x - 6, y + 5, fill="#64748b", outline="#ffffff", width=1.0, tags=(tag,))
+            txt = c.create_text(x - 2, y, anchor="w", text=lbl, font=("Segoe UI", 8, "bold"), fill="#0f172a", tags=(tag,))
+            self._audit_pills[key] = {"dot": dot, "txt": txt}
+            c.tag_bind(tag, "<Button-1>", lambda _e: self.open_audit_dashboard())
+            c.tag_bind(tag, "<Enter>", lambda _e, t=tag: self._set_hover(t))
+            c.tag_bind(tag, "<Leave>", lambda _e: self._set_hover(None))
+
+        ab_bg = c.create_image(361, y, image=self._sprites["btn_aqua_audit"], tags=("btn_audit",))
+        ab_txt = c.create_text(361, y, text="Dashboard", font=("Segoe UI", 8, "bold"), fill="#0f172a", tags=("btn_audit",))
+        self._audit_btn_ids = {"bg": ab_bg, "txt": ab_txt}
+        c.tag_bind("btn_audit", "<Button-1>", lambda _e: self.toggle_audit_dashboard())
+        c.tag_bind("btn_audit", "<Enter>", lambda _e: self._set_hover("btn_audit"))
+        c.tag_bind("btn_audit", "<Leave>", lambda _e: self._set_hover(None))
 
     def _draw_action_buttons(self) -> None:
         c = self.canvas
-        cy = 525
+        cy = 524
 
         s_bg = c.create_image(109, cy, image=self._sprites["btn_start"], tags=("btn_start",))
         s_icon = c.create_polygon(70, cy - 9, 70, cy + 9, 86, cy, fill="#ffffff", outline="", tags=("btn_start",))
@@ -426,30 +465,30 @@ class RiskPanel:
 
     def _draw_footer_card(self) -> None:
         c = self.canvas
-        c.create_image(210, 644, image=self._sprites["card_foot"])
-        self._status_pill = c.create_image(210, 591, image=self._sprites["sub_status"])
+        c.create_image(210, 642, image=self._sprites["card_foot"])
+        self._status_pill = c.create_image(210, 586, image=self._sprites["sub_status"])
         self._status_text = c.create_text(
-            36, 591, anchor="w", width=self.WIDTH - 76,
+            36, 586, anchor="w", width=self.WIDTH - 76,
             text=f"Status: {self.state.status}",
             font=("Segoe UI", 10, "bold"), fill="#15803d",
         )
-        c.create_image(210, 631, image=self._sprites["sub_trade"])
+        c.create_image(210, 624, image=self._sprites["sub_trade"])
         self._trade_text = c.create_text(
-            36, 631, anchor="w", width=self.WIDTH - 76,
+            36, 624, anchor="w", width=self.WIDTH - 76,
             text=f"Trade: {self.state.trade_info}",
             font=("Segoe UI", 9, "bold"), fill="#1d4ed8",
         )
 
         # Deterministic Risk Gate summary + Manual Reset pill button
-        self._risk_pill = c.create_image(173, 667, image=self._sprites["sub_risk"])
+        self._risk_pill = c.create_image(173, 662, image=self._sprites["sub_risk"])
         self._risk_text = c.create_text(
-            36, 667, anchor="w", width=274,
+            36, 662, anchor="w", width=274,
             text=self.state.risk_summary,
             font=("Segoe UI", 8, "bold"), fill="#0f172a",
         )
-        rs_bg = c.create_image(360, 667, image=self._sprites["btn_reset"], tags=("btn_reset",))
+        rs_bg = c.create_image(360, 662, image=self._sprites["btn_reset"], tags=("btn_reset",))
         rs_txt = c.create_text(
-            360, 667, text="Reset",
+            360, 662, text="Reset",
             font=("Segoe UI", 9, "bold"), fill="#0f172a", tags=("btn_reset",),
         )
         self._reset_btn_ids = {"bg": rs_bg, "txt": rs_txt}
@@ -458,15 +497,15 @@ class RiskPanel:
         c.tag_bind("btn_reset", "<Leave>", lambda _e: self._set_hover(None))
 
         # Clean vector blue newspaper icon matching reference
-        c.create_rectangle(33, 696, 51, 712, fill="#dbeafe", outline="#2563eb", width=1.4)
-        c.create_rectangle(36, 699, 42, 704, fill="#2563eb", outline="")
-        c.create_line(44, 700, 49, 700, fill="#2563eb", width=1.4)
-        c.create_line(44, 703, 49, 703, fill="#2563eb", width=1.4)
-        c.create_line(36, 707, 49, 707, fill="#1d4ed8", width=1.3)
-        c.create_line(36, 709, 46, 709, fill="#1d4ed8", width=1.3)
+        c.create_rectangle(33, 694, 51, 710, fill="#dbeafe", outline="#2563eb", width=1.4)
+        c.create_rectangle(36, 697, 42, 702, fill="#2563eb", outline="")
+        c.create_line(44, 698, 49, 698, fill="#2563eb", width=1.4)
+        c.create_line(44, 701, 49, 701, fill="#2563eb", width=1.4)
+        c.create_line(36, 705, 49, 705, fill="#1d4ed8", width=1.3)
+        c.create_line(36, 707, 46, 707, fill="#1d4ed8", width=1.3)
 
         self._news_text = c.create_text(
-            58, 704, anchor="w", width=self.WIDTH - 90,
+            58, 702, anchor="w", width=self.WIDTH - 90,
             text="Next USD High news: checking calendar...",
             font=("Segoe UI", 9, "bold"), fill="#0f172a",
         )
@@ -1269,6 +1308,485 @@ class RiskPanel:
         ).pack(side="right")
         self._guide_win = win
 
+    @staticmethod
+    def _audit_status_palette(status: str) -> tuple[str, str, str, str]:
+        """Returns (accent_hex, badge_bg, badge_fg, pill_dot_hex) for an audit status."""
+        st = str(status or "OFFLINE").upper()
+        if st == "HEALTHY":
+            return ("#10b981", "#064e3b", "#6ee7b7", "#16a34a")
+        if st == "WARNING":
+            return ("#f59e0b", "#78350f", "#fde68a", "#d97706")
+        if st == "CRITICAL":
+            return ("#ef4444", "#7f1d1d", "#fecaca", "#dc2626")
+        return ("#94a3b8", "#334155", "#cbd5e1", "#64748b")
+
+    def _get_live_audit_snapshot(self) -> dict[str, Any]:
+        """Reads cached Self-Audit snapshot safely without blocking UI refresh."""
+        if callable(self.get_audit_snapshot):
+            try:
+                snap = self.get_audit_snapshot()
+                if isinstance(snap, dict) and isinstance(snap.get("cards"), dict):
+                    return snap
+            except Exception as exc:
+                return self._fallback_audit_snapshot(error=str(exc))
+        if hasattr(self.state, "audit_snapshot"):
+            try:
+                snap = self.state.audit_snapshot
+                if isinstance(snap, dict) and isinstance(snap.get("cards"), dict):
+                    return snap
+            except Exception:
+                pass
+        return self._fallback_audit_snapshot()
+
+    @staticmethod
+    def _fallback_audit_snapshot(error: str = "") -> dict[str, Any]:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        warn = error or "Self-Audit snapshot unavailable until monitor starts."
+        def _blank_card(title: str) -> dict[str, Any]:
+            return {
+                "name": title,
+                "status": "WARNING",
+                "last_check": ts,
+                "error_count": 0,
+                "warnings": [warn],
+                "diagnostics": {},
+            }
+        return {
+            "timestamp": ts,
+            "overall": "WARNING",
+            "account_id": "unknown",
+            "uptime_seconds": 0.0,
+            "intervals": {},
+            "cards": {
+                "ai": _blank_card("AI HEALTH"),
+                "system": _blank_card("SYSTEM HEALTH"),
+                "trade": _blank_card("TRADE HEALTH"),
+                "risk": _blank_card("RISK HEALTH"),
+            },
+        }
+
+    @staticmethod
+    def _format_card_diagnostics(card_key: str, card: dict[str, Any]) -> str:
+        """Formats per-module Self-Audit diagnostics into a clean, readable report."""
+        d = card.get("diagnostics") or {}
+        if not d:
+            return "Waiting for first audit sweep..."
+
+        if card_key == "ai":
+            conn = d.get("api_connected")
+            conn_txt = "CONNECTED" if conn is True else ("DISCONNECTED" if conn is False else "UNVERIFIED")
+            last_lat = d.get("last_latency_ms")
+            avg_lat = d.get("avg_latency_ms")
+            lat_txt = (
+                f"{float(last_lat):.0f} ms (avg {float(avg_lat or last_lat):.0f} ms)"
+                if last_lat is not None
+                else "not measured"
+            )
+            v_lat = d.get("voice_latency_ms")
+            v_lat_txt = f"{float(v_lat):.0f} ms" if v_lat is not None else "n/a"
+            gate_txt = "BLOCKED (AI unavailable)" if d.get("block_ai_entries") else "CLEAR"
+            lines = [
+                f"Enabled: {'YES' if d.get('ai_enabled') else 'NO'}   Key: {'SET' if d.get('has_api_key') else 'MISSING'}   API: {conn_txt}",
+                f"Primary Model : {d.get('primary_model') or 'none'} [{d.get('primary_status', 'UNKNOWN')}]",
+                f"Fallback Model: {d.get('secondary_model') or 'none'} [{d.get('secondary_status', 'UNKNOWN')}]",
+                f"Latency       : {lat_txt}",
+                f"Failures      : Timeouts {d.get('timeout_errors', 0)} | Bad JSON {d.get('invalid_json_errors', 0)} | Total {d.get('decision_failures', 0)}",
+                f"Consec / Rate : {d.get('consecutive_failures', 0)} consecutive | {float(d.get('failure_rate_pct', 0.0)):.1f}% fail rate",
+                f"Voice AI      : {d.get('voice_ai_status', 'IDLE')} | Latency {v_lat_txt} | TTS missed {d.get('tts_missed_recent', 0)}",
+                f"Entry Gate    : {gate_txt}",
+            ]
+            if d.get("last_error"):
+                lines.append(f"Last Error    : {str(d.get('last_error'))[:64]}")
+            return "\n".join(lines)
+
+        if card_key == "system":
+            cpu = d.get("cpu_pct")
+            ram = d.get("ram_pct")
+            avail = d.get("ram_avail_mb")
+            tot = d.get("ram_total_mb")
+            disk = d.get("disk_free_gb")
+            d_used = d.get("disk_used_pct")
+            up_s = float(d.get("uptime_seconds") or 0.0)
+            mins, secs = divmod(int(up_s), 60)
+            hrs, mins = divmod(mins, 60)
+            net_ok = d.get("internet_ok")
+            net_txt = "ONLINE" if net_ok is True else ("OFFLINE" if net_ok is False else "UNVERIFIED")
+            br_ok = d.get("browser_connected")
+            br_txt = "CONNECTED" if br_ok is True else ("DISCONNECTED" if br_ok is False else "NOT STARTED")
+            wk = d.get("worker_alive")
+            wk_txt = "ALIVE" if wk is True else ("STOPPED" if wk is False else ("RUNNING" if d.get("agent_running") else "STANDBY"))
+            cpu_txt = f"{float(cpu):.1f}%" if cpu is not None else "sampling"
+            ram_txt = f"{float(ram):.1f}% ({avail}/{tot} MB free)" if ram is not None else "unavailable"
+            disk_txt = f"{float(disk):.2f} GB free ({float(d_used or 0.0):.1f}% used)" if disk is not None else "unavailable"
+            lines = [
+                f"CPU Usage     : {cpu_txt}",
+                f"RAM Usage     : {ram_txt}",
+                f"Disk Space    : {disk_txt}",
+                f"App Uptime    : {hrs:02d}h {mins:02d}m {secs:02d}s   (PID {d.get('python_pid', '?')})",
+                f"Worker Health : {wk_txt}   |   Agent Active: {'YES' if d.get('agent_running') else 'NO'}",
+                f"Internet Link : {net_txt}",
+                f"Exness Browser: {br_txt} (disconnects: {d.get('browser_disconnect_count', 0)})",
+                f"Exceptions    : {d.get('app_exceptions', 0)}",
+            ]
+            if d.get("browser_error"):
+                lines.append(f"Browser Note  : {str(d.get('browser_error'))[:64]}")
+            elif d.get("last_exception"):
+                lines.append(f"Last Exc      : {str(d.get('last_exception'))[:64]}")
+            return "\n".join(lines)
+
+        if card_key == "trade":
+            br_ok = d.get("browser_connected")
+            pos_ok = d.get("broker_readable")
+            sp = d.get("spread")
+            msp = d.get("max_spread")
+            slip = d.get("last_slippage")
+            sp_txt = f"{float(sp):.3f} (max {float(msp):.3f})" if sp is not None and msp is not None else ("n/a" if sp is None else f"{float(sp):.3f}")
+            slip_txt = f"{float(slip):+.3f}" if slip is not None else "none"
+            lines = [
+                f"Exness Conn   : {'CONNECTED' if br_ok else 'OFFLINE'}   DOM Readable: {'YES' if pos_ok else 'NO'}",
+                f"Open Trades   : {d.get('open_positions_count', 0)} live (Agent: {d.get('agent_open_trades', 0)} | Manual RO: {d.get('manual_open_trades', 0)})",
+                f"TP/SL Audit   : {d.get('missing_tp_sl_count', 0)} unprotected now ({d.get('tp_sl_missing_total', 0)} total events)",
+                f"Order Safety  : Dup live {d.get('duplicate_live_orders', 0)} | Blocked dups {d.get('duplicate_attempts_blocked', 0)}",
+                f"Execution     : {d.get('exec_failures_count', 0)} failures | Last slippage: {slip_txt}",
+                f"Spread        : {sp_txt}",
+                f"Reconcile     : {d.get('journal_mismatches', 0)} mismatch | Unreconciled: {d.get('unreconciled_open', 0)} | Halt: {'YES' if d.get('broker_unverified_halt') else 'NO'}",
+            ]
+            if d.get("last_exec_error"):
+                lines.append(f"Last Exec Err : {str(d.get('last_exec_error'))[:64]}")
+            return "\n".join(lines)
+
+        # risk
+        acct_ok = "VERIFIED" if d.get("account_verified") else "UNVERIFIED"
+        st_ok = "VERIFIED" if d.get("risk_state_verified") else "BLOCKED"
+        lock_txt = f"LOCKED ({d.get('lock_reason')})" if d.get("is_locked") else "UNLOCKED"
+        dl = float(d.get("daily_loss_limit_usd") or 0.0)
+        dl_txt = f"${dl:.2f}" if dl > 0 else "OFF ($0)"
+        lines = [
+            f"Account       : {d.get('account_id', '?')} ({acct_ok}) | State: {d.get('risk_state_account', '?')}",
+            f"Risk File     : {st_ok} | Corrupt: {'YES' if d.get('corrupt_state') else 'NO'} | Save errs: {d.get('save_error_count', 0)}",
+            f"Daily Loss    : ${float(d.get('day_pnl') or 0.0):+.2f} / Limit {dl_txt}",
+            f"Drawdown      : {float(d.get('drawdown_pct') or 0.0):.2f}% / Max {float(d.get('drawdown_limit_pct') or 0.0):.1f}%",
+            f"Consec Losses : {d.get('consecutive_losses', 0)} / {d.get('max_consecutive_losses', 0)} | RR: 1:{float(d.get('rr_ratio') or 0.0):.1f}",
+            f"Exposure      : {d.get('open_positions_count', 0)}/{d.get('max_open_positions', 0)} pos | {float(d.get('open_lots') or 0.0):.3f}/{float(d.get('max_total_exposure_lots') or 0.0):.3f} lots",
+            f"Reset / Lock  : {d.get('current_day', '?')} ({d.get('daily_reset_timezone', 'Asia/Karachi')} {int(d.get('daily_reset_hour', 0)):02d}:00) | {lock_txt}",
+        ]
+        if d.get("last_save_error"):
+            lines.append(f"Save Error    : {str(d.get('last_save_error'))[:64]}")
+        return "\n".join(lines)
+
+    def close_audit_dashboard(self) -> None:
+        win = getattr(self, "_audit_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+        self._audit_win = None
+        self._audit_card_widgets = {}
+        self._audit_header_widgets = {}
+
+    def toggle_audit_dashboard(self) -> None:
+        win = getattr(self, "_audit_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self.close_audit_dashboard()
+                    return
+            except Exception:
+                pass
+        self.open_audit_dashboard()
+
+    def open_audit_dashboard(self) -> None:
+        """Opens the clean 4-card Self-Audit Health Dashboard window."""
+        win = getattr(self, "_audit_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    self._refresh_audit_dashboard_widgets()
+                    return
+            except Exception:
+                self._audit_win = None
+
+        w = tk.Toplevel(self.root)
+        w.title("Qamar AI Agent FX - Self-Audit Dashboard")
+        w.geometry("920x660")
+        w.minsize(820, 580)
+        w.configure(bg="#0b1220")
+        w.protocol("WM_DELETE_WINDOW", self.close_audit_dashboard)
+
+        # Header banner
+        hdr = tk.Frame(w, bg="#0f172a", highlightbackground="#1e293b", highlightthickness=1)
+        hdr.pack(fill="x", padx=14, pady=(12, 8))
+
+        hdr_top = tk.Frame(hdr, bg="#0f172a")
+        hdr_top.pack(fill="x", padx=14, pady=(10, 4))
+        tk.Label(
+            hdr_top,
+            text="QAMAR AI AGENT FX - SELF-AUDIT ENGINE",
+            font=("Segoe UI", 12, "bold"),
+            fg="#f8fafc",
+            bg="#0f172a",
+        ).pack(side="left")
+
+        overall_badge = tk.Label(
+            hdr_top,
+            text="CHECKING...",
+            font=("Segoe UI", 9, "bold"),
+            fg="#fde68a",
+            bg="#78350f",
+            padx=12,
+            pady=3,
+        )
+        overall_badge.pack(side="right")
+
+        meta_lbl = tk.Label(
+            hdr,
+            text="Account: --   |   Last Sweep: --   |   Monitoring Only (Read-Only Guard)",
+            font=("Segoe UI", 8),
+            fg="#94a3b8",
+            bg="#0f172a",
+            anchor="w",
+        )
+        meta_lbl.pack(fill="x", padx=14, pady=(0, 9))
+
+        self._audit_header_widgets = {
+            "overall_badge": overall_badge,
+            "meta_lbl": meta_lbl,
+        }
+
+        # 2x2 Health Cards grid
+        grid = tk.Frame(w, bg="#0b1220")
+        grid.pack(fill="both", expand=True, padx=14, pady=4)
+        grid.grid_columnconfigure(0, weight=1, uniform="audit_col")
+        grid.grid_columnconfigure(1, weight=1, uniform="audit_col")
+        grid.grid_rowconfigure(0, weight=1, uniform="audit_row")
+        grid.grid_rowconfigure(1, weight=1, uniform="audit_row")
+
+        card_specs = [
+            ("ai", "AI HEALTH", 0, 0),
+            ("system", "SYSTEM HEALTH", 0, 1),
+            ("trade", "TRADE HEALTH", 1, 0),
+            ("risk", "RISK HEALTH", 1, 1),
+        ]
+        self._audit_card_widgets = {}
+        for key, title, row, col in card_specs:
+            outer = tk.Frame(grid, bg="#111a2e", highlightbackground="#1e293b", highlightthickness=1)
+            outer.grid(row=row, column=col, sticky="nsew", padx=6, pady=6)
+
+            accent = tk.Frame(outer, bg="#64748b", width=5)
+            accent.pack(side="left", fill="y")
+
+            body = tk.Frame(outer, bg="#111a2e")
+            body.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+
+            top_row = tk.Frame(body, bg="#111a2e")
+            top_row.pack(fill="x")
+            tk.Label(
+                top_row,
+                text=title,
+                font=("Segoe UI", 10, "bold"),
+                fg="#f1f5f9",
+                bg="#111a2e",
+            ).pack(side="left")
+
+            badge = tk.Label(
+                top_row,
+                text="OFFLINE",
+                font=("Segoe UI", 8, "bold"),
+                fg="#cbd5e1",
+                bg="#334155",
+                padx=9,
+                pady=2,
+            )
+            badge.pack(side="right")
+
+            sub_lbl = tk.Label(
+                body,
+                text="Last check: --   |   Errors: 0",
+                font=("Segoe UI", 8),
+                fg="#94a3b8",
+                bg="#111a2e",
+                anchor="w",
+            )
+            sub_lbl.pack(fill="x", pady=(4, 6))
+
+            warn_lbl = tk.Label(
+                body,
+                text="Warnings: None",
+                font=("Segoe UI", 8, "bold"),
+                fg="#6ee7b7",
+                bg="#0b1526",
+                anchor="w",
+                justify="left",
+                wraplength=390,
+                padx=8,
+                pady=5,
+            )
+            warn_lbl.pack(fill="x", pady=(0, 6))
+
+            diag_lbl = tk.Label(
+                body,
+                text="",
+                font=("Consolas", 8),
+                fg="#cbd5e1",
+                bg="#09101d",
+                anchor="nw",
+                justify="left",
+                padx=8,
+                pady=6,
+            )
+            diag_lbl.pack(fill="both", expand=True)
+
+            self._audit_card_widgets[key] = {
+                "outer": outer,
+                "accent": accent,
+                "badge": badge,
+                "sub_lbl": sub_lbl,
+                "warn_lbl": warn_lbl,
+                "diag_lbl": diag_lbl,
+            }
+
+        # Footer buttons
+        footer = tk.Frame(w, bg="#0b1220")
+        footer.pack(fill="x", padx=14, pady=(6, 12))
+
+        footer_note = tk.Label(
+            footer,
+            text="Automatic background monitoring active",
+            font=("Segoe UI", 8),
+            fg="#94a3b8",
+            bg="#0b1220",
+            anchor="w",
+        )
+        footer_note.pack(side="left")
+        self._audit_header_widgets["footer_note"] = footer_note
+
+        def _on_save_report() -> None:
+            if callable(self.on_audit_save_report):
+                try:
+                    p = self.on_audit_save_report()
+                    if p:
+                        footer_note.configure(text=f"Saved daily report: {Path(p).name}", fg="#6ee7b7")
+                        return
+                except Exception as exc:
+                    footer_note.configure(text=f"Report save failed: {exc}", fg="#fca5a5")
+                    return
+            footer_note.configure(text="Report callback unavailable", fg="#fde68a")
+
+        def _on_run_audit_now() -> None:
+            if callable(self.on_audit_refresh):
+                try:
+                    snap = self.on_audit_refresh()
+                    if isinstance(snap, dict):
+                        self._refresh_audit_dashboard_widgets(snap)
+                    footer_note.configure(text="Fresh audit sweep completed", fg="#6ee7b7")
+                    return
+                except Exception as exc:
+                    footer_note.configure(text=f"Audit refresh failed: {exc}", fg="#fca5a5")
+                    return
+            self._refresh_audit_dashboard_widgets()
+
+        tk.Button(
+            footer,
+            text="Hide",
+            command=self.close_audit_dashboard,
+            bg="#334155",
+            fg="#f8fafc",
+            activebackground="#475569",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="right")
+
+        tk.Button(
+            footer,
+            text="Save Report",
+            command=_on_save_report,
+            bg="#0f766e",
+            fg="#ffffff",
+            activebackground="#0d9488",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+        tk.Button(
+            footer,
+            text="Run Audit Now",
+            command=_on_run_audit_now,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+        self._audit_win = w
+        self._refresh_audit_dashboard_widgets()
+
+    def _refresh_audit_dashboard_widgets(self, snapshot: dict[str, Any] | None = None) -> None:
+        win = getattr(self, "_audit_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+        except Exception:
+            return
+
+        snap = snapshot if isinstance(snapshot, dict) else self._get_live_audit_snapshot()
+        hdr = getattr(self, "_audit_header_widgets", {}) or {}
+        overall = str(snap.get("overall", "WARNING")).upper()
+        _, ov_bg, ov_fg, _ = self._audit_status_palette(overall)
+        if "overall_badge" in hdr:
+            hdr["overall_badge"].configure(text=f"OVERALL: {overall}", bg=ov_bg, fg=ov_fg)
+        if "meta_lbl" in hdr:
+            intervals = snap.get("intervals") or {}
+            fast_s = intervals.get("fast_check_seconds", 5)
+            net_s = intervals.get("internet_check_seconds", 15)
+            ai_s = intervals.get("ai_check_seconds", 30)
+            rep_s = intervals.get("report_seconds", 300)
+            hdr["meta_lbl"].configure(
+                text=(
+                    f"Account: {snap.get('account_id', '?')}   |   "
+                    f"Last Sweep: {snap.get('timestamp', '--')}   |   "
+                    f"Cadence: Fast {fast_s}s / Net {net_s}s / AI {ai_s}s / Report {rep_s}s   |   "
+                    f"Monitoring Only"
+                )
+            )
+
+        cards = snap.get("cards") or {}
+        widgets = getattr(self, "_audit_card_widgets", {}) or {}
+        for key, refs in widgets.items():
+            card = cards.get(key) or {}
+            st = str(card.get("status", "OFFLINE")).upper()
+            acc_hex, b_bg, b_fg, _ = self._audit_status_palette(st)
+            refs["accent"].configure(bg=acc_hex)
+            refs["badge"].configure(text=st, bg=b_bg, fg=b_fg)
+            refs["sub_lbl"].configure(
+                text=f"Last check: {card.get('last_check', '--')}   |   Errors: {card.get('error_count', 0)}"
+            )
+            warns = list(card.get("warnings") or [])
+            if warns:
+                warn_text = "\n".join(f"! {w}" for w in warns[:3])
+                warn_fg = "#fecaca" if st in ("CRITICAL", "OFFLINE") else "#fde68a"
+            else:
+                warn_text = "Warnings: None (all checks clear)"
+                warn_fg = "#6ee7b7"
+            refs["warn_lbl"].configure(text=warn_text, fg=warn_fg)
+            refs["diag_lbl"].configure(text=self._format_card_diagnostics(key, card))
+
     def _sync_switch(self, sw: dict[str, Any], on: bool) -> None:
         c = self.canvas
         x1, x2, cy = sw["x1"], sw["x2"], sw["cy"]
@@ -1325,6 +1843,9 @@ class RiskPanel:
         if self._guide_btn_ids:
             g_sprite = "btn_aqua_guide_h" if self._hover_target == "btn_guide" else "btn_aqua_guide"
             c.itemconfigure(self._guide_btn_ids["bg"], image=self._sprites[g_sprite])
+        if self._audit_btn_ids:
+            a_sprite = "btn_aqua_audit_h" if self._hover_target == "btn_audit" else "btn_aqua_audit"
+            c.itemconfigure(self._audit_btn_ids["bg"], image=self._sprites[a_sprite])
 
         if getattr(self, "_risk_text", 0) and getattr(self, "_risk_pill", 0):
             c.itemconfigure(self._risk_text, text=self.state.risk_summary)
@@ -1432,9 +1953,21 @@ class RiskPanel:
             c.itemconfigure(self._news_text, text=news_msg)
 
         self._sync_controls()
+        try:
+            audit_snap = self._get_live_audit_snapshot()
+            audit_cards = audit_snap.get("cards") or {}
+            for key, refs in self._audit_pills.items():
+                st = str((audit_cards.get(key) or {}).get("status", "OFFLINE")).upper()
+                _, _, _, dot_hex = self._audit_status_palette(st)
+                c.itemconfigure(refs["dot"], fill=dot_hex)
+            if getattr(self, "_audit_win", None) is not None:
+                self._refresh_audit_dashboard_widgets(audit_snap)
+        except Exception:
+            pass
         self.root.after(500, self._refresh_status)
 
     def _on_window_close(self) -> None:
+        self.close_audit_dashboard()
         self.on_kill()
         self.close_chat()
         self.close_guide()

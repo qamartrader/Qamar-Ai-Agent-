@@ -95,6 +95,9 @@ class ExnessTerminal:
         self.last_positions_readable: bool = True
         self.last_positions_error: str | None = None
         self.last_page_change: str | None = None
+        self.last_browser_connected: bool | None = None
+        self.last_browser_error: str | None = None
+        self.browser_disconnect_count: int = 0
 
     def _try_attach(self) -> bool:
         """Pehle se chal rahe Qamar browser se judne ki koshish karta hai."""
@@ -212,7 +215,11 @@ class ExnessTerminal:
             self.wait_for_terminal(timeout_s=60)
             self._wait_for_portfolio_and_expand()
             self._set_tab_title()
-        except Exception:
+            self.last_browser_connected = True
+            self.last_browser_error = None
+        except Exception as exc:
+            self.last_browser_connected = False
+            self.last_browser_error = str(exc)
             self.close()
             raise
 
@@ -280,6 +287,7 @@ class ExnessTerminal:
             self._page = None
             self._attached = False
             self._owner_thread_id = None
+            self.last_browser_connected = False
             if self._pw is not None:
                 try:
                     self._pw.stop()
@@ -289,14 +297,24 @@ class ExnessTerminal:
 
     def _require_page(self) -> Page:
         if self._page is None:
+            self.last_browser_connected = False
+            self.last_browser_error = "Terminal page is not open."
             raise TerminalError("Terminal page is not open.")
         try:
             if self._page.is_closed():
+                self.last_browser_connected = False
+                self.last_browser_error = "Qamar browser terminal tab was closed."
+                self.browser_disconnect_count += 1
                 raise TerminalError("Qamar browser terminal tab was closed.")
         except TerminalError:
             raise
         except Exception as exc:
+            self.last_browser_connected = False
+            self.last_browser_error = f"Terminal connection lost: {exc}"
+            self.browser_disconnect_count += 1
             raise TerminalError(f"Terminal connection lost: {exc}") from exc
+        self.last_browser_connected = True
+        self.last_browser_error = None
         return self._page
 
     def _trade_button_strategies(self, page: Page, side: str) -> list[Locator]:

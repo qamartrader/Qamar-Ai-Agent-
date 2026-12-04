@@ -2179,6 +2179,11 @@ class StreamingConversationClient:
         self._history_lock = threading.Lock()
         self._client: Any = None
         self._cached_key: str = ""
+        self._voice_ai_lock = threading.Lock()
+        self.last_llm_error: str | None = None
+        self.last_llm_latency_ms: float | None = None
+        self.llm_error_count: int = 0
+        self.llm_success_count: int = 0
 
     def _get_client(self) -> Any:
         key = resolve_nvidia_api_key(self.config, project_root=self.project_root)
@@ -2354,6 +2359,7 @@ class StreamingConversationClient:
         require_tool_first = bool(use_tools and user_text and _LIVE_TOOL_INTENT_RE.search(user_text))
         models_to_try = [self.model] + ([self.alt_model] if self.alt_model and self.alt_model != self.model else [])
         for m_name in models_to_try:
+            t_req0 = time.perf_counter()
             try:
                 yielded = False
                 for sent in self._stream_completion(
@@ -2367,8 +2373,16 @@ class StreamingConversationClient:
                     yielded = True
                     yield sent
                 if yielded or cancel_event.is_set():
+                    with self._voice_ai_lock:
+                        self.last_llm_latency_ms = round((time.perf_counter() - t_req0) * 1000.0, 1)
+                        self.last_llm_error = None
+                        self.llm_success_count += 1
                     return
             except Exception as exc:
+                with self._voice_ai_lock:
+                    self.last_llm_latency_ms = round((time.perf_counter() - t_req0) * 1000.0, 1)
+                    self.last_llm_error = f"{type(exc).__name__}: {exc}"
+                    self.llm_error_count += 1
                 print(f"[Voice warning] Streaming LLM error on {m_name}: {exc}")
 
         fallback = build_grounded_narration_fallback(snapshot, brief=(prompt_kind == "narration"))
@@ -2764,15 +2778,6 @@ class LiveVoiceEngine:
                 self._last_tts_error_mono = now
         if should_alert:
             alert_text = f"Advisor voice audio failed (Edge TTS): {short_err}"
-            if hasattr(self.state, "set_status"):
-                try:
-                    self.state.set_status(alert_text, is_alert=True)
-                except Exception:
-                    pass
-            try:
-                self._emit_chat("agent", alert_text, source="voice_error")
-            except Exception:
-                pass
             if self.journal is not None and hasattr(self.journal, "record"):
                 try:
                     self.journal.record(
@@ -2780,6 +2785,15 @@ class LiveVoiceEngine:
                         error=raw_err[:240],
                         text=str(chunk_text or "")[:160],
                     )
+                except Exception:
+                    pass
+            try:
+                self._emit_chat("agent", alert_text, source="voice_error")
+            except Exception:
+                pass
+            if hasattr(self.state, "set_status"):
+                try:
+                    self.state.set_status(alert_text, is_alert=True)
                 except Exception:
                     pass
 
@@ -2921,6 +2935,31 @@ class LiveVoiceEngine:
         if status == "MISSED":
             print(f"[Voice MISSED] chunk={text!r} err={error}")
         return entry
+
+    def get_voice_ai_telemetry(self) -> dict[str, Any]:
+        """Returns thread-safe Voice AI & TTS health metrics for SelfAuditEngine."""
+        with self.llm._voice_ai_lock:
+            llm_err = self.llm.last_llm_error
+            llm_lat = self.llm.last_llm_latency_ms
+            llm_ok = self.llm.llm_success_count
+            llm_fail = self.llm.llm_error_count
+        with self._voice_log_lock:
+            recent_logs = list(self.voice_log)[-25:]
+        missed_cnt = sum(1 for r in recent_logs if r.get("status") == "MISSED")
+        spoken_cnt = sum(1 for r in recent_logs if r.get("status") in ("SPOKEN", "RETRY_SPOKEN"))
+        last_tts_err = next((str(r.get("error") or "") for r in reversed(recent_logs) if r.get("status") == "MISSED"), "")
+        return {
+            "voice_enabled": self.can_speak_audio(),
+            "active_voice": self.tts.active_voice,
+            "voice_ai_status": "ERROR" if llm_err else ("OK" if llm_ok > 0 else "IDLE"),
+            "last_llm_error": llm_err,
+            "last_llm_latency_ms": llm_lat,
+            "llm_success_count": llm_ok,
+            "llm_error_count": llm_fail,
+            "tts_recent_spoken": spoken_cnt,
+            "tts_recent_missed": missed_cnt,
+            "last_tts_error": last_tts_err,
+        }
 
     def interrupt(self) -> None:
         """Stops current agent speech immediately on user barge-in and clears pending chunks."""
