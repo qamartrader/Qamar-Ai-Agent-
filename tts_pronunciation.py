@@ -296,6 +296,16 @@ class PronunciationManager:
             if key in s:
                 s = re.sub(pattern, rep, s)
 
+        # 3b) Convert long 6+ digit account/order IDs concisely (last 4 digits) instead of 10-word crore strings
+        def _acct_id_repl(match: re.Match[str]) -> str:
+            raw_lbl = (match.group(1) or "").strip().rstrip("#").strip()
+            digits = match.group(2)
+            tail4 = " ".join(_URDU_0_TO_99[int(ch)][1] for ch in digits[-4:])
+            return f"{raw_lbl} نمبر {tail4}".strip()
+
+        s = re.sub(r"(?:(?<=^)|(?<=\s))(account\s*#?|id\s*#?|#)(\d{6,})(?=\b)", _acct_id_repl, s, flags=re.IGNORECASE)
+        s = re.sub(r"(?<![A-Za-z0-9.])(\d{7,})(?![A-Za-z0-9.])", lambda m: " ".join(_URDU_0_TO_99[int(c)][1] for c in m.group(1)[-4:]), s)
+
         # 4) Convert remaining numeric literals (3639, 3639.50, 4000, .04) to Urdu script words
         def _num_repl(match: re.Match[str]) -> str:
             raw = match.group(0)
@@ -336,7 +346,10 @@ class PronunciationManager:
                 say_tok = str(dict_spec.get("say_as", core)) if (dict_spec and dict_spec.get("say_as")) else core
                 out_tokens.append(f"{lead}{say_tok}{trail}")
 
-        return re.sub(r"\s+", " ", " ".join(out_tokens)).strip()
+        joined = re.sub(r"\s+", " ", " ".join(out_tokens)).strip()
+        # Normalize harsh exclamation punctuation to Urdu stop (prevents Edge ur-PK-AsadNeural 1006 / NoAudioReceived)
+        joined = re.sub(r"!+", "۔", joined)
+        return joined
 
     def route_word_spans(
         self,

@@ -4439,31 +4439,31 @@ def test_2026_12_04_streaming_edge_fast_timeout_and_retry_benchmark() -> None:
 
     cfg = _base_config()
     vo = cfg["voice_optimization"]
-    assert vo["first_audio_timeout_seconds"] == 6.0
-    assert vo["hedge_delay_seconds"] == 2.6
+    assert vo["first_audio_timeout_seconds"] == 9.0
+    assert vo["hedge_delay_seconds"] == 4.5
     assert vo["fast_retry_delay_seconds"] == 0.25
     assert vo["stream_playback"] is True
     assert vo["chat_voice_sync"] is True
-    assert vo["chat_voice_sync_timeout_seconds"] == 6.5
+    assert vo["chat_voice_sync_timeout_seconds"] == 12.0
     assert vo["first_chunk_max_words"] == 8
 
     with tempfile.TemporaryDirectory() as tmp:
         tts = BilingualTTS(cfg, project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
         try:
             tts._initialized = True
-            assert tts.first_audio_timeout_seconds == 6.0
-            assert tts.hedge_delay_seconds == 2.6
+            assert tts.first_audio_timeout_seconds == 9.0
+            assert tts.hedge_delay_seconds == 4.5
             assert tts._retry_wait_seconds() == 0.25
 
             # First attempt times out fast, retry #1 succeeds strictly via ur-PK-AsadNeural and fires on_audio_start
             tries = {"n": 0}
             started = {"flag": False}
 
-            def _flaky_stream(prepared, voice_name, *, on_audio_start=None, first_audio_timeout_s=6.0, **_kw):
+            def _flaky_stream(prepared, voice_name, *, on_audio_start=None, first_audio_timeout_s=9.0, **_kw):
                 assert voice_name == "ur-PK-AsadNeural"
                 tries["n"] += 1
                 if tries["n"] == 1:
-                    assert first_audio_timeout_s <= 6.5
+                    assert first_audio_timeout_s <= 9.5
                     raise TimeoutError("Edge stalled attempt 0")
                 if on_audio_start is not None:
                     started["flag"] = True
@@ -4487,6 +4487,64 @@ def test_2026_12_04_streaming_edge_fast_timeout_and_retry_benchmark() -> None:
             sbuf = StreamingSentenceBuffer(chunk_max_words=15, first_chunk_max_words=8)
             out1 = sbuf.push("Gold 3639.50 par support le raha hai, ")
             assert out1 == ["Gold 3639.50 par support le raha hai,"]
+        finally:
+            tts.close()
+
+
+def test_2026_12_04_edge_asad_crash_prevention_and_urdu_prep() -> None:
+    """Verifies Urdu script mapping, short ID formatting, NoAudioReceived retry repair, and isolated connectors."""
+    import inspect
+    from live_voice import BilingualTTS, _ROMAN_TO_URDU_MAP, _ROMAN_URDU_MARKERS
+
+    cfg = _base_config()
+    with tempfile.TemporaryDirectory() as tmp:
+        tts = BilingualTTS(cfg, project_root=Path(tmp), user_settings_path=Path(tmp) / "us.json")
+        try:
+            tts._initialized = True
+            prep = lambda txt: tts.pronouncer.prepare_single_voice_text(
+                txt, roman_map=_ROMAN_TO_URDU_MAP, roman_markers=_ROMAN_URDU_MARKERS
+            )
+            assert prep("Walaikum assalam!") == "وعلیکم السلام۔"
+            assert prep("ibe kon si trade chal rahi hy") == "ابھی کون سی trade چل رہی ہے"
+            acc_prep = prep("Account #17000155766 active hai.")
+            assert acc_prep == "Account نمبر پانچ سات چھ چھ active ہے."
+            assert "کروڑ" not in acc_prep
+            assert prep("Alert!") == "خبردار، توجہ فرمائیں۔"
+            assert prep("Hy!") == "ہے۔"
+            assert tts._clean_for_edge(prep("Hy!"), repair_level=1) == "جی، ہے۔"
+            assert tts._clean_for_edge("Check!", repair_level=1) == "جی، Check۔"
+
+            fetch_src = inspect.getsource(tts._fetch_edge_pcm)
+            stream_src = inspect.getsource(tts._stream_edge_live_once)
+            assert "force_close=True" in fetch_src and "_async_get_connector" not in fetch_src
+            assert "force_close=True" in stream_src and "_async_get_connector" not in stream_src
+
+            # Retry auto-repairs unmapped ASCII cue with Urdu anchor when attempt 0 hits Edge NoAudioReceived
+            seen_texts: list[str] = []
+
+            def _repairing_stream(prepared, voice_name, **_kw):
+                assert voice_name == "ur-PK-AsadNeural"
+                seen_texts.append(prepared)
+                if len(seen_texts) == 1:
+                    raise RuntimeError("NoAudioReceived: No audio was received. Please verify that your parameters are correct.")
+                return {"status": "SPOKEN", "buffer_ms": 140.0, "first_audio_ms": 90.0, "error": ""}
+
+            tts._stream_edge_live_once = _repairing_stream  # type: ignore[method-assign]
+            res = tts.speak_streaming("Check!", retry_limit=2)
+            assert res["status"] == "RETRY_SPOKEN" and res["retries"] == 1
+            assert seen_texts == ["Check۔", "جی، Check۔"]
+
+            # Deferred multi-chunk _PendingChatSync: child timer stays held until parent releases
+            from live_voice import _PendingChatSync
+            emitted: list[str] = []
+            s1 = _PendingChatSync(lambda: emitted.append("chunk1"), timeout_s=0.15)
+            s2 = _PendingChatSync(lambda: emitted.append("chunk2"), timeout_s=0.12, prev_sync=s1)
+            time.sleep(0.08)
+            assert emitted == [], f"Emitted prematurely before parent release: {emitted}"
+            s1.release()
+            assert emitted == ["chunk1"]
+            time.sleep(0.2)
+            assert emitted == ["chunk1", "chunk2"]
         finally:
             tts.close()
 

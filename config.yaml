@@ -151,14 +151,14 @@ voice_optimization:
   tts_retry: 2                           # Asad Edge fail ho to 2 dafa retry, dusri voice kabhi nahi
   tts_retry_delay_seconds: 1.0
   fast_retry_delay_seconds: 0.25         # Edge hiccup/timeout par tez 250ms reconnect retry
-  first_audio_timeout_seconds: 6.0       # slow ISP par Edge 6s tak allow, hung socket 6s par cut
-  hedge_delay_seconds: 2.6               # agar 2.6s mein pehla audio na aye to backup socket race shuru
+  first_audio_timeout_seconds: 9.0       # hung Edge socket 9s par cut (attempt 0 budget; retries up to 14s)
+  hedge_delay_seconds: 4.5               # agar 4.5s mein pehla audio na aye to backup socket race shuru
   packet_idle_timeout_seconds: 2.5       # stream beech mein ruk jaye to 2.5s par recovery
-  total_chunk_timeout_seconds: 12.0      # har chunk ki max Edge fetch time limit
+  total_chunk_timeout_seconds: 18.0      # har chunk ki max Edge fetch time limit
   stream_playback: true                  # pehla chunk poora download hone se pehle live stream play karo
   stream_prebuffer_ms: 40                # pehla 40ms PCM block milte hi foran speak shuru (zero wait)
   chat_voice_sync: true                  # chat/advisor text tabhi show jab Asad ki awaz play ho (exact sync)
-  chat_voice_sync_timeout_seconds: 6.5   # hard safety limit taake network offline par text na ruke
+  chat_voice_sync_timeout_seconds: 12.0  # hard safety limit taake network offline par text na ruke
   never_skip_chunk: true                 # koi chunk silent skip nahi hoga
   min_audio_buffer_ms: 1000              # audio buffer ceiling config (live playback uses 40ms low latency)
   post_chunk_wait_ms: 150                # agla chunk tayyar na ho to smooth 150ms wait

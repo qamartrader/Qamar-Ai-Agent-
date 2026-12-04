@@ -213,36 +213,37 @@ _LIVE_TOOL_INTENT_RE = re.compile(
 
 _ROMAN_URDU_MARKERS = {
     "hai", "hain", "ho", "hoon", "tha", "thi", "the", "raha", "rahi", "rahe", "rahega", "rahegi",
-    "ka", "ki", "ke", "ko", "par", "pe", "se", "mein", "main", "abhi", "nahi", "koi", "bhi", "kuch",
+    "ka", "ki", "ke", "ko", "par", "pe", "se", "mein", "main", "abhi", "ibe", "nahi", "koi", "bhi", "kuch",
     "kya", "kyunke", "isliye", "chahiye", "kar", "karo", "karen", "karein", "karun", "karunga", "karega",
     "dekho", "ruko", "tees", "sau", "chaar", "hazaar", "hazar", "lakh", "untalis", "upar", "neeche", "qareeb",
     "door", "mashwara", "aaj", "mujhe", "aap", "tum", "yahan", "wahan", "lekin", "aur", "agar", "theek",
     "band", "bas", "batao", "bolein", "ja", "aa", "hoga", "hogi", "hota", "hoti", "chal", "chalta", "chalti",
     "khula", "khuli", "gaya", "gayi", "gaye", "jayega", "jayegi", "milega", "ban", "banti", "waqt", "mausam",
-    "kitna", "kahan", "kaunsa", "kaisa", "kaisi", "mil", "sakta", "sakti", "sakte", "jaldi", "pakka", "wapas",
+    "kitna", "kahan", "kaunsa", "kon", "si", "kaisa", "kaisi", "mil", "sakta", "sakti", "sakte", "jaldi", "pakka", "wapas",
     "bhai", "zaroor", "acha", "achha", "baat", "liye", "wala", "wali", "wale", "sirf", "bina", "jao",
     "lo", "do", "toh", "phir", "suno", "sun", "khud", "hamesha", "beech", "matlab", "yaar", "dost",
+    "walaikum", "assalam", "assalamu", "assalamualikum", "alaikum", "salam", "yaad", "jee", "gee",
 }
 
 _ROMAN_TO_URDU_MAP = {
-    "abhi": "ابھی", "aaj": "آج", "kal": "کل", "aur": "اور", "lekin": "لیکن",
+    "abhi": "ابھی", "ibe": "ابھی", "ab": "اب", "aaj": "آج", "kal": "کل", "aur": "اور", "lekin": "لیکن",
     "agar": "اگر", "magar": "مگر", "phir": "پھر", "to": "تو", "toh": "تو", "bhi": "بھی",
-    "hai": "ہے", "hain": "ہیں", "ho": "ہو", "hoon": "ہوں", "hu": "ہوں", "tha": "تھا", "thi": "تھی",
+    "hai": "ہے", "hain": "ہیں", "ho": "ہو", "hoon": "ہوں", "hu": "ہوں", "hy": "ہے", "tha": "تھا", "thi": "تھی",
     "ka": "کا", "ki": "کی", "ke": "کے", "ko": "کو", "par": "پر", "pe": "پہ", "se": "سے",
     "mein": "میں", "main": "میں", "hum": "ہم", "aap": "آپ", "tum": "تم", "ye": "یہ",
     "yeh": "یہ", "wo": "وہ", "woh": "وہ", "kya": "کیا", "kyunke": "کیونکہ", "kyun": "کیوں",
     "kahan": "کہاں", "kab": "کب", "kaise": "کیسے", "kaisa": "کیسا", "kaisi": "کیسی",
-    "kaunsa": "کونسا", "kaun": "کون", "kitna": "کتنا", "kitni": "کتنی",
-    "nahi": "نہیں", "na": "نہ", "haan": "ہاں", "han": "ہاں", "ji": "جی", "mat": "مت",
+    "kaunsa": "کونسا", "kaun": "کون", "kon": "کون", "si": "سی", "kitna": "کتنا", "kitni": "کتنی",
+    "nahi": "نہیں", "na": "نہ", "haan": "ہاں", "han": "ہاں", "ji": "جی", "jee": "جی", "gee": "جی", "mat": "مت",
     "raha": "رہا", "rahi": "رہی", "rahe": "رہے", "ja": "جا", "jao": "جاؤ", "aa": "آ",
     "upar": "اوپر", "neeche": "نیچے", "qareeb": "قریب", "bilkul": "بالکل", "door": "دور",
     "tees": "تیس", "sau": "سو", "hazar": "ہزار", "hazaar": "ہزار", "chaar": "چار", "lakh": "لاکھ",
     "untalis": "انتالیس", "chal": "چل", "chalo": "چلو", "chalta": "چلتا", "chalti": "چلتی",
-    "chahiye": "چاہیے", "kar": "کر", "karo": "کرو", "karen": "کریں", "karein": "کریں",
-    "band": "بند", "bas": "بس", "theek": "ٹھیک", "ruko": "رکو", "ruk": "رک", "dekho": "دیکھو",
+    "chahiye": "چاہیے", "kar": "کر", "karo": "کرو", "karen": "کریں", "karein": "کریں", "karna": "کرنا",
+    "band": "بند", "bas": "بس", "theek": "ٹھیک", "ruko": "رکو", "ruk": "رک", "ruka": "رکا", "ruki": "روکی", "dekho": "دیکھو",
     "mashwara": "مشورہ", "khabar": "خبر", "waqt": "وقت", "mausam": "موسم",
     "khula": "کھلا", "khuli": "کھلی", "gaya": "گیا", "gayi": "گئی", "gaye": "گئے",
-    "bana": "بنا", "banti": "بنتی", "banta": "بنتا", "mil": "مل", "mila": "ملا", "milega": "ملے گا",
+    "bana": "بنا", "banti": "بنتی", "banta": "بنتا", "mil": "مل", "mila": "ملا", "mili": "ملی", "milega": "ملے گا",
     "hoga": "ہوگا", "hogi": "ہوگی", "sakta": "سکتا", "sakti": "سکتی", "mera": "میرا",
     "meri": "میری", "mere": "میرے", "nazar": "نظر", "pehle": "پہلے", "baad": "بعد",
     "wapas": "واپس", "jaldi": "جلدی", "pakka": "پکا", "thoda": "تھوڑا", "zyada": "زیادہ",
@@ -253,7 +254,7 @@ _ROMAN_TO_URDU_MAP = {
     "khamosh": "خاموش", "sahi": "صحیح", "subah": "صبح", "shaam": "شام", "raat": "رات",
     "saath": "ساتھ", "darmiyan": "درمیان", "yahan": "یہاں", "wahan": "وہاں", "tab": "تب",
     "jab": "جب", "sab": "سب", "koi": "کوئی", "kuch": "کچھ", "taraf": "طرف", "haalat": "حالت",
-    "lag": "لگ", "chuka": "چکا", "chuki": "چکی", "karna": "کرنا", "hona": "ہونا", "lena": "لینا",
+    "lag": "لگ", "chuka": "چکا", "chuki": "چکی", "hona": "ہونا", "lena": "لینا",
     "dena": "دینا", "doon": "دوں", "le": "لے", "de": "دے", "lo": "لو", "do": "دو",
     "taake": "تاکہ", "rahega": "رہے گا", "rahegi": "رہے گی", "isliye": "اس لیے", "karun": "کروں",
     "karunga": "کروں گا", "karega": "کرے گا", "karenge": "کریں گے", "jayega": "جائے گا",
@@ -262,7 +263,11 @@ _ROMAN_TO_URDU_MAP = {
     "liye": "لیے", "wala": "والا", "wali": "والی", "wale": "والے", "sirf": "صرف", "bina": "بنا",
     "khud": "خود", "hamesha": "ہمیشہ", "matlab": "مطلب", "beech": "بیچ", "yaar": "یار",
     "dost": "دوست", "apna": "اپنا", "apni": "اپنی", "apne": "اپنے", "shukriya": "شکریہ",
-    "salam": "سلام", "kholo": "کھولو", "rakho": "رکھو", "mujhe": "مجھے",
+    "salam": "سلام", "alaikum": "علیکم", "walaikum": "وعلیکم", "assalam": "السلام",
+    "assalamu": "السلام", "assalamualikum": "السلام علیکم", "wa": "و",
+    "hi": "السلام علیکم", "hello": "السلام علیکم", "alert": "خبردار، توجہ فرمائیں",
+    "khabardar": "خبردار", "tawajjah": "توجہ", "warning": "انتباہ", "danger": "خطرہ",
+    "yaad": "یاد", "kholo": "کھولو", "rakho": "رکھو", "mujhe": "مجھے",
 }
 
 
@@ -566,33 +571,61 @@ class _PendingChatSync:
         self,
         emit_fn: Callable[[], Any],
         *,
-        timeout_s: float = 4.0,
+        timeout_s: float = 12.0,
         prev_sync: _PendingChatSync | None = None,
     ) -> None:
         self._emit_fn = emit_fn
         self._prev_sync = prev_sync
+        self._timeout_s = max(0.0, float(timeout_s))
         self._lock = threading.Lock()
         self._done = False
         self._timer: threading.Timer | None = None
-        if timeout_s > 0:
-            self._timer = threading.Timer(float(timeout_s), self.release)
-            self._timer.daemon = True
-            self._timer.start()
+        self._next_syncs: list[_PendingChatSync] = []
+        if prev_sync is not None and not prev_sync._attach_child_timer(self):
+            return
+        self._start_fallback_timer()
+
+    def _start_fallback_timer(self) -> None:
+        if self._timeout_s <= 0:
+            return
+        with self._lock:
+            if self._done or self._timer is not None:
+                return
+            t = threading.Timer(self._timeout_s, self.release)
+            t.daemon = True
+            self._timer = t
+        t.start()
+
+    def _attach_child_timer(self, child: _PendingChatSync) -> bool:
+        """Returns True if parent is already resolved (child can arm now), False if deferred until parent finishes."""
+        with self._lock:
+            if self._done:
+                return True
+            self._next_syncs.append(child)
+            return False
 
     def release(self) -> None:
         if self._prev_sync is not None:
             self._prev_sync.release()
         timer_to_cancel: threading.Timer | None = None
         should_emit = False
+        children: list[_PendingChatSync] = []
         with self._lock:
             if not self._done:
                 self._done = True
                 should_emit = True
                 timer_to_cancel = self._timer
                 self._timer = None
+                children = list(self._next_syncs)
+                self._next_syncs.clear()
         if timer_to_cancel is not None:
             try:
                 timer_to_cancel.cancel()
+            except Exception:
+                pass
+        for ch in children:
+            try:
+                ch._start_fallback_timer()
             except Exception:
                 pass
         if should_emit:
@@ -603,13 +636,21 @@ class _PendingChatSync:
 
     def cancel(self) -> None:
         timer_to_cancel: threading.Timer | None = None
+        children: list[_PendingChatSync] = []
         with self._lock:
             self._done = True
             timer_to_cancel = self._timer
             self._timer = None
+            children = list(self._next_syncs)
+            self._next_syncs.clear()
         if timer_to_cancel is not None:
             try:
                 timer_to_cancel.cancel()
+            except Exception:
+                pass
+        for ch in children:
+            try:
+                ch.cancel()
             except Exception:
                 pass
 
@@ -718,10 +759,10 @@ class BilingualTTS:
         self.tts_retry = max(0, int(vocfg.get("tts_retry", 2)))
         self.tts_retry_delay_seconds = max(0.05, float(vocfg.get("tts_retry_delay_seconds", 1.0)))
         self.fast_retry_delay_seconds = max(0.05, float(vocfg.get("fast_retry_delay_seconds", 0.25)))
-        self.first_audio_timeout_seconds = max(1.0, float(vocfg.get("first_audio_timeout_seconds", 6.0)))
-        self.hedge_delay_seconds = max(0.0, float(vocfg.get("hedge_delay_seconds", 2.6)))
+        self.first_audio_timeout_seconds = max(1.0, float(vocfg.get("first_audio_timeout_seconds", 9.0)))
+        self.hedge_delay_seconds = max(0.0, float(vocfg.get("hedge_delay_seconds", 4.5)))
         self.packet_idle_timeout_seconds = max(0.8, float(vocfg.get("packet_idle_timeout_seconds", 2.5)))
-        self.total_chunk_timeout_seconds = max(3.0, float(vocfg.get("total_chunk_timeout_seconds", 12.0)))
+        self.total_chunk_timeout_seconds = max(3.0, float(vocfg.get("total_chunk_timeout_seconds", 18.0)))
         self.stream_playback = bool(vocfg.get("stream_playback", True))
         self.stream_prebuffer_ms = max(40, int(vocfg.get("stream_prebuffer_ms", 40)))
         self.min_audio_buffer_ms = max(0, int(vocfg.get("min_audio_buffer_ms", 1000)))
@@ -991,6 +1032,49 @@ class BilingualTTS:
                 self._playback_rms_i16 = 0.0
                 self.is_speaking.clear()
 
+    @staticmethod
+    def _clean_for_edge(text: str, *, repair_level: int = 0) -> str:
+        """Normalizes punctuation & short ASCII phrases so ur-PK-AsadNeural never crashes with NoAudioReceived/1006."""
+        s = re.sub(r"!+", "۔", str(text or "").strip())
+        s = re.sub(r"\s+[-—–]+\s+", "، ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        if not s:
+            return ""
+        has_urdu = bool(_URDU_SCRIPT_RE.search(s))
+        words = s.split()
+        if repair_level == 0:
+            if not has_urdu and len(words) <= 2:
+                return f"جی، {s.rstrip('۔.? ')}۔"
+            return s
+        # Repair attempt after NoAudioReceived / 1006: ensure natural Urdu carrier and strip awkward symbols
+        s2 = re.sub(r"[^\w\s\u0600-\u06FF،۔.?]", " ", s)
+        s2 = re.sub(r"\s+", " ", s2).strip(" ۔.,،?!")
+        if not s2:
+            return "توجہ فرمائیں۔"
+        if not _URDU_SCRIPT_RE.search(s2):
+            return f"جی، {s2}۔" if len(s2.split()) <= 5 else f"توجہ فرمائیں، {s2}۔"
+        return f"جی، {s2}۔" if len(s2.split()) <= 2 else f"{s2}۔"
+
+    @staticmethod
+    async def _safe_close_async(pending: Any, aiter: Any, conn: Any) -> None:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await asyncio.wait_for(pending, timeout=0.25)
+            except BaseException:
+                pass
+        aclose = getattr(aiter, "aclose", None)
+        if callable(aclose):
+            try:
+                await asyncio.wait_for(aclose(), timeout=0.25)
+            except BaseException:
+                pass
+        if conn is not None and not conn.closed:
+            try:
+                await asyncio.wait_for(conn.close(), timeout=0.25)
+            except BaseException:
+                pass
+
     def _fetch_edge_pcm(
         self,
         text: str,
@@ -998,38 +1082,42 @@ class BilingualTTS:
         *,
         cancel_event: threading.Event | None,
         enabled_fn: Callable[[], bool] | None,
-        first_audio_timeout_s: float = 3.2,
-        packet_idle_timeout_s: float = 2.2,
-        total_timeout_s: float = 9.0,
+        first_audio_timeout_s: float = 9.0,
+        packet_idle_timeout_s: float = 2.5,
+        total_timeout_s: float = 18.0,
     ) -> tuple[Any, int]:
-        """Buffers and decodes an Edge TTS chunk to mono float32 PCM over a persistent warm connector."""
+        """Buffers and decodes an Edge TTS chunk to mono float32 PCM over an isolated per-call connector."""
+        import socket
+        import aiohttp  # type: ignore
         import av  # type: ignore
         import edge_tts  # type: ignore
         import numpy as np  # type: ignore
 
         sr = 24000
+        safe_text = self._clean_for_edge(text, repair_level=0) or text
 
         def _should_abort() -> bool:
             return self._aborted(cancel_event, enabled_fn)
 
         async def _download_and_decode() -> tuple[Any, int]:
-            conn = await self._async_get_connector(reset=False)
-            comm = edge_tts.Communicate(
-                text,
-                voice_name,
-                rate=self._rate_str(),
-                connector=conn,
-                connect_timeout=4,
-                receive_timeout=max(4, int(math.ceil(float(packet_idle_timeout_s) + 1.0))),
-            )
-            codec = av.CodecContext.create("mp3", "r")
-            resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
-            got_first_audio = False
-            pcm_parts: list[Any] = []
-            aiter = comm.stream().__aiter__()
+            local_conn: Any = None
+            aiter: Any = None
             pending: asyncio.Task[Any] | None = None
-
             try:
+                local_conn = aiohttp.TCPConnector(family=socket.AF_INET, force_close=True)
+                comm = edge_tts.Communicate(
+                    safe_text,
+                    voice_name,
+                    rate=self._rate_str(),
+                    connector=local_conn,
+                    connect_timeout=4,
+                    receive_timeout=max(4, int(math.ceil(float(packet_idle_timeout_s) + 1.0))),
+                )
+                codec = av.CodecContext.create("mp3", "r")
+                resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
+                got_first_audio = False
+                pcm_parts: list[Any] = []
+                aiter = comm.stream().__aiter__()
                 t_connect = time.monotonic()
                 last_pkt_mono = t_connect
                 while True:
@@ -1038,7 +1126,6 @@ class BilingualTTS:
                     now_m = time.monotonic()
                     elapsed = now_m - t_connect
                     if elapsed > total_timeout_s:
-                        await self._async_get_connector(reset=True)
                         raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
                     if pending is None:
                         pending = asyncio.ensure_future(aiter.__anext__())
@@ -1049,13 +1136,10 @@ class BilingualTTS:
                         now_m = time.monotonic()
                         elapsed = now_m - t_connect
                         if not got_first_audio and elapsed > first_audio_timeout_s:
-                            await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS first-audio timeout (>{first_audio_timeout_s:.1f}s)")
                         if got_first_audio and (now_m - last_pkt_mono) > packet_idle_timeout_s:
-                            await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS mid-stream stall (>{packet_idle_timeout_s:.1f}s)")
                         if elapsed > total_timeout_s:
-                            await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
                         continue
                     task = pending
@@ -1064,9 +1148,6 @@ class BilingualTTS:
                         chunk = task.result()
                     except StopAsyncIteration:
                         break
-                    except Exception:
-                        await self._async_get_connector(reset=True)
-                        raise
                     last_pkt_mono = time.monotonic()
                     if chunk.get("type") != "audio":
                         continue
@@ -1079,28 +1160,16 @@ class BilingualTTS:
                     for rf in resampler.resample(frame):
                         got_first_audio = True
                         pcm_parts.append(rf.to_ndarray().reshape(-1).astype(np.float32))
+                if not pcm_parts:
+                    raise RuntimeError("Edge TTS returned empty audio stream")
+                return np.concatenate(pcm_parts), sr
             finally:
-                if pending is not None and not pending.done():
-                    pending.cancel()
-                    try:
-                        await pending
-                    except BaseException:
-                        pass
-                aclose = getattr(aiter, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except BaseException:
-                        pass
-
-            if not pcm_parts:
-                raise RuntimeError("Edge TTS returned empty audio stream")
-            return np.concatenate(pcm_parts), sr
+                await self._safe_close_async(pending, aiter, local_conn)
 
         loop = self._ensure_async_loop()
         fut = asyncio.run_coroutine_threadsafe(_download_and_decode(), loop)
         try:
-            return fut.result(timeout=float(total_timeout_s) + 2.0)
+            return fut.result(timeout=float(total_timeout_s) + 1.0)
         except Exception:
             fut.cancel()
             raise
@@ -1134,27 +1203,25 @@ class BilingualTTS:
         pcm_q: queue.Queue[tuple[int, str, Any]] = queue.Queue()
         stop_flags: dict[int, threading.Event] = {0: threading.Event(), 1: threading.Event()}
         futs: dict[int, Any] = {}
+        safe_edge_txt = self._clean_for_edge(prepared_text, repair_level=0) or prepared_text
         t_start = time.monotonic()
+        attempt_deadline = t_start + float(first_audio_timeout_s)
         first_audio_ms: dict[int, float] = {}
 
         def _worker_aborted(wid: int) -> bool:
             return stop_flags[wid].is_set() or self._aborted(cancel_event, enabled_fn)
 
-        async def _produce_pcm(wid: int, *, use_shared_conn: bool) -> None:
+        async def _produce_pcm(wid: int) -> None:
             local_conn: Any = None
             aiter: Any = None
             pending: asyncio.Task[Any] | None = None
             try:
-                if use_shared_conn:
-                    conn = await self._async_get_connector(reset=False)
-                else:
-                    local_conn = aiohttp.TCPConnector(family=socket.AF_INET)
-                    conn = local_conn
+                local_conn = aiohttp.TCPConnector(family=socket.AF_INET, force_close=True)
                 comm = edge_tts.Communicate(
-                    prepared_text,
+                    safe_edge_txt,
                     voice_name,
                     rate=self._rate_str(),
-                    connector=conn,
+                    connector=local_conn,
                     connect_timeout=4,
                     receive_timeout=max(4, int(math.ceil(float(packet_idle_timeout_s) + 1.0))),
                 )
@@ -1169,11 +1236,10 @@ class BilingualTTS:
                         pcm_q.put((wid, "ABORT", None))
                         return
                     now_m = time.monotonic()
-                    elapsed = now_m - t_conn
-                    if elapsed > total_timeout_s:
-                        if use_shared_conn:
-                            await self._async_get_connector(reset=True)
+                    if (now_m - t_conn) > total_timeout_s:
                         raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
+                    if not got_first_audio and now_m > attempt_deadline:
+                        raise TimeoutError(f"Edge TTS first-audio timeout (>{first_audio_timeout_s:.1f}s)")
                     if pending is None:
                         pending = asyncio.ensure_future(aiter.__anext__())
                     done, _ = await asyncio.wait({pending}, timeout=0.05)
@@ -1182,18 +1248,11 @@ class BilingualTTS:
                             pcm_q.put((wid, "ABORT", None))
                             return
                         now_m = time.monotonic()
-                        elapsed = now_m - t_conn
-                        if not got_first_audio and elapsed > first_audio_timeout_s:
-                            if use_shared_conn:
-                                await self._async_get_connector(reset=True)
+                        if not got_first_audio and now_m > attempt_deadline:
                             raise TimeoutError(f"Edge TTS first-audio timeout (>{first_audio_timeout_s:.1f}s)")
                         if got_first_audio and (now_m - last_pkt_mono) > packet_idle_timeout_s:
-                            if use_shared_conn:
-                                await self._async_get_connector(reset=True)
                             raise TimeoutError(f"Edge TTS mid-stream stall (>{packet_idle_timeout_s:.1f}s)")
-                        if elapsed > total_timeout_s:
-                            if use_shared_conn:
-                                await self._async_get_connector(reset=True)
+                        if (now_m - t_conn) > total_timeout_s:
                             raise TimeoutError(f"Edge TTS total chunk timeout (>{total_timeout_s:.1f}s)")
                         continue
                     task = pending
@@ -1202,10 +1261,6 @@ class BilingualTTS:
                         chunk = task.result()
                     except StopAsyncIteration:
                         break
-                    except Exception:
-                        if use_shared_conn:
-                            await self._async_get_connector(reset=True)
-                        raise
                     last_pkt_mono = time.monotonic()
                     if chunk.get("type") != "audio":
                         continue
@@ -1232,26 +1287,10 @@ class BilingualTTS:
             except Exception as exc:
                 pcm_q.put((wid, "ERR", exc))
             finally:
-                if pending is not None and not pending.done():
-                    pending.cancel()
-                    try:
-                        await pending
-                    except BaseException:
-                        pass
-                aclose = getattr(aiter, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except BaseException:
-                        pass
-                if local_conn is not None and not local_conn.closed:
-                    try:
-                        await local_conn.close()
-                    except BaseException:
-                        pass
+                await self._safe_close_async(pending, aiter, local_conn)
 
         loop = self._ensure_async_loop()
-        futs[0] = asyncio.run_coroutine_threadsafe(_produce_pcm(0, use_shared_conn=True), loop)
+        futs[0] = asyncio.run_coroutine_threadsafe(_produce_pcm(0), loop)
         hedged_started = False
         winner_id: int | None = None
         err_by_worker: dict[int, Exception] = {}
@@ -1261,7 +1300,7 @@ class BilingualTTS:
             if hedged_started or winner_id is not None or self._aborted(cancel_event, enabled_fn):
                 return
             hedged_started = True
-            futs[1] = asyncio.run_coroutine_threadsafe(_produce_pcm(1, use_shared_conn=False), loop)
+            futs[1] = asyncio.run_coroutine_threadsafe(_produce_pcm(1), loop)
 
         def _claim_winner(wid: int) -> None:
             nonlocal winner_id
@@ -1452,16 +1491,18 @@ class BilingualTTS:
 
         max_retries = self.tts_retry if retry_limit is None else max(0, int(retry_limit))
         last_err = ""
+        cur_text = prepared
+        repair_lvl = 0
         for attempt in range(max_retries + 1):
             if self._aborted(cancel_event, enabled_fn):
                 return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
             try:
                 res = self._stream_edge_live_once(
-                    prepared,
+                    cur_text,
                     self.active_voice,
                     cancel_event=cancel_event,
                     enabled_fn=enabled_fn,
-                    first_audio_timeout_s=self.first_audio_timeout_seconds if attempt == 0 else min(7.5, self.first_audio_timeout_seconds + 1.5),
+                    first_audio_timeout_s=self.first_audio_timeout_seconds if attempt == 0 else min(15.0, self.first_audio_timeout_seconds + (2.5 * attempt)),
                     packet_idle_timeout_s=self.packet_idle_timeout_seconds,
                     total_timeout_s=self.total_chunk_timeout_seconds,
                     prebuffer_ms=self.stream_prebuffer_ms,
@@ -1491,6 +1532,10 @@ class BilingualTTS:
                 if self._aborted(cancel_event, enabled_fn):
                     return {"status": "INTERRUPTED", "engine": f"edge:{self.active_voice}", "retries": attempt, "buffer_ms": 0.0, "error": ""}
                 last_err = str(exc)
+                low_err = last_err.lower()
+                if any(tok in low_err for tok in ("noaudio", "without sending any audio", "1006", "empty audio")):
+                    repair_lvl += 1
+                    cur_text = self._clean_for_edge(cur_text, repair_level=repair_lvl)
                 if attempt < max_retries:
                     delay_s = self._retry_wait_seconds()
                     print(
@@ -1562,6 +1607,8 @@ class BilingualTTS:
             return None
 
         last_err = ""
+        cur_text = prepared
+        repair_lvl = 0
         for attempt in range(max_retries + 1):
             if self._aborted(cancel_event, enabled_fn):
                 return None
@@ -1569,11 +1616,11 @@ class BilingualTTS:
                 fetch_kw: dict[str, Any] = {"cancel_event": cancel_event, "enabled_fn": enabled_fn}
                 if "_fetch_edge_pcm" not in self.__dict__:
                     fetch_kw["first_audio_timeout_s"] = (
-                        self.first_audio_timeout_seconds if attempt == 0 else min(5.5, self.first_audio_timeout_seconds + 1.5)
+                        self.first_audio_timeout_seconds if attempt == 0 else min(15.0, self.first_audio_timeout_seconds + (2.5 * attempt))
                     )
                     fetch_kw["packet_idle_timeout_s"] = self.packet_idle_timeout_seconds
                     fetch_kw["total_timeout_s"] = self.total_chunk_timeout_seconds
-                samples, sr = self._fetch_edge_pcm(prepared, self.active_voice, **fetch_kw)
+                samples, sr = self._fetch_edge_pcm(cur_text, self.active_voice, **fetch_kw)
                 dur_ms = round(len(samples) / float(sr) * 1000.0, 1) if len(samples) else 0.0
                 self.last_error = ""
                 return {
@@ -1586,7 +1633,7 @@ class BilingualTTS:
                     "retries": attempt,
                     "buffer_ms": dur_ms,
                     "error": "",
-                    "prepared_text": prepared,
+                    "prepared_text": cur_text,
                 }
             except InterruptedError:
                 return None
@@ -1594,6 +1641,12 @@ class BilingualTTS:
                 if self._aborted(cancel_event, enabled_fn):
                     return None
                 last_err = str(exc)
+                low_err = last_err.lower()
+                if "_fetch_edge_pcm" not in self.__dict__ and any(
+                    tok in low_err for tok in ("noaudio", "without sending any audio", "1006", "empty audio")
+                ):
+                    repair_lvl += 1
+                    cur_text = self._clean_for_edge(cur_text, repair_level=repair_lvl)
                 if attempt < max_retries:
                     delay_s = self._retry_wait_seconds()
                     print(
@@ -2379,7 +2432,7 @@ class LiveVoiceEngine:
         self.min_audio_buffer_ms = max(0, int(vocfg.get("min_audio_buffer_ms", 1000)))
         self.post_chunk_wait_ms = max(20, int(vocfg.get("post_chunk_wait_ms", 150)))
         self.chat_voice_sync = bool(vocfg.get("chat_voice_sync", True))
-        self.chat_voice_sync_timeout_seconds = max(0.5, float(vocfg.get("chat_voice_sync_timeout_seconds", 6.5)))
+        self.chat_voice_sync_timeout_seconds = max(0.5, float(vocfg.get("chat_voice_sync_timeout_seconds", 12.0)))
 
         self.shutdown_timeout_seconds = max(0.2, float(scfg.get("shutdown_timeout_seconds", 1.0)))
         self.kill_audio_first = bool(scfg.get("kill_audio_first", True))
