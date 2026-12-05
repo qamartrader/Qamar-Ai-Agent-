@@ -57,14 +57,76 @@ def _ft_to_int(ft: _FileTime) -> int:
 
 
 class _OSMetricsReader:
-    """Reads real CPU, RAM, and disk metrics using stdlib + Windows Win32 APIs (no external deps)."""
+    """Reads real CPU, RAM, and disk metrics using stdlib + Win32 APIs / Linux /proc (no external deps)."""
 
     def __init__(self, project_root: Path) -> None:
         self.project_root = Path(project_root)
         self._prev_cpu_sample: tuple[int, int, int] | None = None
+        self._prev_proc_cpu: tuple[int, int] | None = None
+
+    @staticmethod
+    def parse_proc_stat_cpu(text: str) -> tuple[int, int] | None:
+        """Extracts (idle_jiffies, total_jiffies) from Linux /proc/stat first 'cpu ' line."""
+        for line in str(text or "").splitlines():
+            if line.startswith("cpu "):
+                parts = line.split()[1:]
+                nums: list[int] = []
+                for p in parts[:8]:
+                    try:
+                        nums.append(int(p))
+                    except ValueError:
+                        return None
+                if len(nums) >= 4:
+                    idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                    total = sum(nums)
+                    return (idle, total)
+        return None
+
+    @staticmethod
+    def parse_proc_meminfo(text: str) -> tuple[float, float, float] | None:
+        """Parses Linux /proc/meminfo into (ram_used_pct, available_mb, total_mb)."""
+        kb: dict[str, int] = {}
+        for line in str(text or "").splitlines():
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            tok = rest.strip().split()
+            if not tok:
+                continue
+            try:
+                kb[key.strip()] = int(tok[0])
+            except ValueError:
+                continue
+        total_kb = kb.get("MemTotal", 0)
+        if total_kb <= 0:
+            return None
+        avail_kb = kb.get("MemAvailable")
+        if avail_kb is None:
+            avail_kb = kb.get("MemFree", 0) + kb.get("Buffers", 0) + kb.get("Cached", 0)
+        used_kb = max(0, total_kb - max(0, avail_kb))
+        pct = round(min(100.0, max(0.0, (used_kb / float(total_kb)) * 100.0)), 1)
+        avail_mb = round(max(0, avail_kb) / 1024.0, 1)
+        total_mb = round(total_kb / 1024.0, 1)
+        return pct, avail_mb, total_mb
 
     def read_cpu_pct(self) -> float | None:
         if os.name != "nt":
+            proc_stat = Path("/proc/stat")
+            if proc_stat.is_file():
+                try:
+                    cur = self.parse_proc_stat_cpu(proc_stat.read_text(encoding="utf-8", errors="replace"))
+                    if cur is not None:
+                        prev = self._prev_proc_cpu
+                        self._prev_proc_cpu = cur
+                        if prev is not None:
+                            d_total = cur[1] - prev[1]
+                            d_idle = cur[0] - prev[0]
+                            if d_total > 0:
+                                busy = max(0, d_total - max(0, d_idle))
+                                return round(min(100.0, max(0.0, (busy / float(d_total)) * 100.0)), 1)
+                        return None
+                except Exception:
+                    pass
             try:
                 load1 = os.getloadavg()[0]
                 cpus = os.cpu_count() or 1
@@ -109,6 +171,15 @@ class _OSMetricsReader:
                     return pct, avail_mb, total_mb
             except Exception:
                 return None, None, None
+        else:
+            meminfo = Path("/proc/meminfo")
+            if meminfo.is_file():
+                try:
+                    parsed = self.parse_proc_meminfo(meminfo.read_text(encoding="utf-8", errors="replace"))
+                    if parsed is not None:
+                        return parsed
+                except Exception:
+                    return None, None, None
         return None, None, None
 
     def read_disk_free_gb(self) -> tuple[float | None, float | None]:

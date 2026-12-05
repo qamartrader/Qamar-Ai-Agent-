@@ -19,18 +19,37 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 
 def find_chrome_executable() -> str | None:
-    """Windows par installed Google Chrome (chrome.exe) dhoondhta hai."""
+    """Windows aur Linux par installed Google Chrome executable dhoondhta hai."""
     candidates: list[Path] = []
-    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LocalAppData"):
-        base = os.environ.get(env_var)
-        if base:
-            candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    if os.name == "nt":
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LocalAppData"):
+            base = os.environ.get(env_var)
+            if base:
+                candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    else:
+        candidates.extend(
+            [
+                Path("/opt/google/chrome/chrome"),
+                Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/google-chrome-stable"),
+                Path("/usr/bin/chromium"),
+                Path("/usr/bin/chromium-browser"),
+                Path("/snap/bin/chromium"),
+            ]
+        )
 
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
 
-    for cmd in ("chrome", "chrome.exe", "google-chrome"):
+    for cmd in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "chrome.exe",
+        "chromium",
+        "chromium-browser",
+    ):
         found = shutil.which(cmd)
         if found:
             return found
@@ -98,8 +117,9 @@ def launch_qamar_browser(config_path: str | Path = PROJECT_ROOT / "config.yaml")
         url,
     ]
     subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    launcher_hint = "run_agent.bat" if os.name == "nt" else "./run_agent.sh"
     print(f"Qamar browser opened ({profile_dir}).")
-    print("Log into Exness inside Qamar browser, then close the browser or run run_agent.bat.")
+    print(f"Log into Exness inside Qamar browser, then close the browser or run {launcher_hint}.")
     return 0
 
 

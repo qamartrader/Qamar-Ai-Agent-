@@ -5,7 +5,7 @@
 <h1 align="center">Qamar AI agent FX</h1>
 
 <p align="center">
-  Local Windows Gold (<code>XAU/USD</code>) Trading Agent for Exness Web Terminal with 3D Liquid Glass Panel, Synced Live Chat, and Natural Pakistani Urdu Voice Call (Asad).
+  Local Windows &amp; Linux Gold (<code>XAU/USD</code>) Trading Agent for Exness Web Terminal with 3D Liquid Glass Panel, Synced Live Chat, Self-Audit Engine, and Natural Pakistani Urdu Voice Call (Asad).
 </p>
 
 > **Demo First, Live Later:**  
@@ -23,15 +23,17 @@
 
 ## 1. Requirements
 
-- **OS:** Windows 10 / 11 (64-bit)
-- **Python:** Python 3.11 or 3.12 ([python.org](https://www.python.org/downloads/) — check **"Add python.exe to PATH"** during install)
-- **Browser:** Google Chrome installed on Windows
-- **Microphone & Speakers / Headset:** Required only when turning **Mic (Input)** ON for live voice calls
+- **OS:** Windows 10 / 11 (64-bit) **or** Linux Desktop (Ubuntu / Debian / Mint / Pop!_OS / Fedora / Arch with X11 or Wayland)
+- **Python:** Python 3.11 or 3.12 (Windows: [python.org](https://www.python.org/downloads/) with **"Add python.exe to PATH"**; Linux: `python3`, `python3-venv`, `python3-tk`)
+- **Browser:** Google Chrome installed (`chrome.exe` on Windows; `google-chrome-stable` on Linux)
+- **Microphone & Speakers / Headset:** Required only when turning **Mic (Input)** ON for live voice calls (on Linux: `portaudio19-dev` / `portaudio` + `ffmpeg`, auto-checked by `install.sh`)
 - **Internet Connection:** Required for Exness Web Terminal, ForexFactory USD news calendar, Microsoft Edge TTS (`ur-PK-AsadNeural`), and Qamar AI (Nemotron)
 
 ---
 
-## 2. One-Click Installation (Fresh PC Setup)
+## 2. One-Click Installation (Fresh Windows / Linux Setup)
+
+### Option A — Windows Setup
 
 1. **Download / Clone the repo:**
    ```bat
@@ -54,12 +56,50 @@
 3. **Create a Desktop Shortcut (Optional):**
    - Double-click **`make_desktop_icon.bat`** to place a **Trading Agent** icon (using `logo.ico`) on your Desktop.
 
+### Option B — Linux Setup (Ubuntu / Debian / Mint / Fedora / Arch)
+
+1. **Clone the repository and run the Linux installer (`install.sh`):**
+   ```bash
+   git clone https://github.com/qamartrader/Qamar-Ai-Agent-.git
+   cd Qamar-Ai-Agent-
+   chmod +x *.sh
+   ./install.sh
+   ```
+   `install.sh` automatically checks Python `3.10+` (`3.11`/`3.12` recommended), installs missing native Linux packages via `apt` / `dnf` / `pacman` / `zypper` (`python3-tk`, `python3-venv`, `portaudio`, `ffmpeg`), builds `.venv`, installs `requirements.txt` + Playwright runtime, checks Google Chrome, and verifies `config.yaml`.
+
+   **OR install manually on Linux (Ubuntu/Debian example):**
+   ```bash
+   sudo apt update && sudo apt install -y python3 python3-venv python3-tk portaudio19-dev libportaudio2 ffmpeg
+   python3 -m venv .venv
+   .venv/bin/python -m pip install --upgrade pip
+   .venv/bin/python -m pip install -r requirements.txt
+   .venv/bin/playwright install chromium
+   ```
+
+   **Install Official Google Chrome on Linux (if not installed yet):**
+   ```bash
+   wget -qO /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+   sudo apt install -y /tmp/google-chrome.deb && rm -f /tmp/google-chrome.deb
+   ```
+   *(Fedora/RHEL: `sudo dnf install -y https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm`)*
+
+2. **Create a Linux Desktop & App Menu Icon (Optional):**
+   ```bash
+   ./make_desktop_icon.sh
+   ```
+
+3. **Launch on Linux:**
+   ```bash
+   ./qamar_browser.sh   # First-time Exness login
+   ./run_agent.sh       # Start Qamar AI Agent FX Panel
+   ```
+
 ---
 
 ## 3. First-Time Login & NVIDIA API Key Setup (Highlighted)
 
 1. **Log into Exness inside Qamar browser:**
-   - Double-click **`qamar_browser.bat`**.
+   - **Windows:** Double-click **`qamar_browser.bat`** — **Linux:** run **`./qamar_browser.sh`**.
    - Log into your Exness account manually and open the **XAU/USD** chart on **Exness Web Terminal**.
    - Close Qamar browser cleanly — your login session stays saved inside your local `qamar-browser/` folder (gitignored, never pushed to GitHub).
 
@@ -71,11 +111,11 @@
    > 2. **Select Model & Generate Key:** Open any Nemotron model page (configured default: `nvidia/nemotron-3.5-super-vl-120b-a12b`), click **Get API Key** (or top-right profile → **API Keys**) → **Generate Key**.
    > 3. **Copy Your Key:** Copy the generated token immediately (it begins with `nvapi-...`). Keep it private!
    > 4. **Paste into Qamar Panel (`Recommended`):**
-   >    - Double-click **`run_agent.bat`** to open the **Qamar AI agent FX** 3D Liquid Glass panel.
+   >    - Launch the panel (**Windows:** double-click **`run_agent.bat`** | **Linux:** run **`./run_agent.sh`**).
    >    - Click the **`AI Key`** button in the **`CONTROLS`** card.
    >    - Paste your `nvapi-...` key and click **`Save Key`**.
    >    - It writes securely to local **`ai_key.txt`** (automatically gitignored — never pushed to GitHub) and displays masked (`***...XXXX`).
-   > 5. **Alternative (Windows Environment Variable):** Instead of the panel dialog, you may set `NVIDIA_API_KEY` (or `QAMAR_AI_API_KEY`) in Windows Environment Variables.
+   > 5. **Alternative (Environment Variable):** Set `NVIDIA_API_KEY` (or `QAMAR_AI_API_KEY`) in Windows Environment Variables or Linux shell (`export NVIDIA_API_KEY="nvapi-..."`).
    > 6. **Without a Key (`ai.fail_open: false`):** When `ai_key.txt` is missing or Qamar AI is offline/unreachable, new entries pause in safe `WAIT` mode (`"Qamar AI offline hai — trade ruka hai"`), while local Voice (Asad Edge TTS + Whisper) and monitoring keep running safely.
 
    > [!CAUTION]
@@ -121,16 +161,25 @@ Stopping does **not** force-close an open trade — your Stop Loss and Take Prof
 ## 6. Verification & Diagnostics
 
 Run the built-in system diagnostic or full logic test suite anytime:
+
+**Windows:**
 ```bat
 diagnose.bat
 ```
 or:
 ```bat
 .venv\Scripts\python.exe tests/test_logic.py
-```
-and verify docs match `config.yaml`:
-```bat
 .venv\Scripts\python.exe check_docs_vs_config.py
+```
+
+**Linux:**
+```bash
+./diagnose.sh
+```
+or:
+```bash
+.venv/bin/python tests/test_logic.py
+.venv/bin/python check_docs_vs_config.py
 ```
 
 ---
@@ -149,7 +198,9 @@ and verify docs match `config.yaml`:
 | `Python not found` | Install Python 3.11 or 3.12 with **Add python.exe to PATH**, then re-run `install.bat`. |
 | Missing module errors | Double-click `install.bat` or run `.venv\Scripts\python.exe -m pip install -r requirements.txt`. |
 | `"Google Chrome not found"` | Install Google Chrome for Windows and press **START**. |
-| `"Buy/Sell button not found"` | Run `qamar_browser.bat` and verify Exness is signed in on the **XAU/USD** tab. |
+| `"Buy/Sell button not found"` | Run `qamar_browser.bat` (Windows) or `./qamar_browser.sh` (Linux) and verify Exness is signed in on the **XAU/USD** tab. |
 | `"Qamar browser is already running"` | Close the open Qamar Chrome window first and click **START** again. |
-| No mic / speaker audio | Make sure **Voice** and **Advisor Voice** are **ON** for speaking (works even with Mic OFF); turn **Mic (Input)** ON to speak via microphone, and check Windows default audio devices. |
-| Startup error in console | Check the last 25 lines of `launch_log.txt` or run `diagnose.bat`. |
+| Linux `tkinter` or audio missing | Run `./install.sh` (or `sudo apt install -y python3-tk portaudio19-dev libportaudio2 ffmpeg` on Ubuntu/Debian). |
+| Linux global hotkey needs sudo | Normal on non-root Linux desktops: click **KILL SWITCH**, press `Ctrl+Shift+X` inside the focused panel, or press `Ctrl+C` in terminal. |
+| No mic / speaker audio | Make sure **Voice** and **Advisor Voice** are **ON** for speaking (works even with Mic OFF); turn **Mic (Input)** ON to speak via microphone, and check OS default audio devices. |
+| Startup error in console | Check the last 25 lines of `launch_log.txt`, or run `diagnose.bat` (Windows) / `./diagnose.sh` (Linux). |

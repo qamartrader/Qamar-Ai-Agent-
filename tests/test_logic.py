@@ -789,6 +789,11 @@ def test_no_user_facing_debug_or_port_words() -> None:
         "qamar_browser.bat",
         "diagnose.bat",
         "make_desktop_icon.bat",
+        "install.sh",
+        "run_agent.sh",
+        "qamar_browser.sh",
+        "diagnose.sh",
+        "make_desktop_icon.sh",
     ]
     pattern = re.compile(r"\b(?:debug|port)\b", re.IGNORECASE)
     for rel in user_facing_files:
@@ -5193,6 +5198,42 @@ def test_self_audit_persistence_dedup_alerts_and_dashboard_ui() -> None:
                 panel.root.destroy()
             except Exception:
                 pass
+
+
+def test_linux_install_scripts_lf_and_proc_metrics() -> None:
+    """Verifies Linux installer/launcher scripts (LF line endings, README coverage) and /proc telemetry parsing."""
+    from qamar_browser import find_chrome_executable
+    from self_audit import _OSMetricsReader
+
+    sh_files = ("install.sh", "run_agent.sh", "qamar_browser.sh", "diagnose.sh", "make_desktop_icon.sh")
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    gitattr = (PROJECT_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.sh text eol=lf" in gitattr and "*.desktop text eol=lf" in gitattr
+
+    for name in sh_files:
+        p = PROJECT_ROOT / name
+        assert p.is_file(), f"Missing Linux script: {name}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"Linux script {name} must use LF line endings (no CR)"
+        assert raw.startswith(b"#!/usr/bin/env bash\n"), f"{name} missing bash shebang"
+        assert name in readme, f"README.md missing Linux script reference: {name}"
+
+    # Verify Linux /proc/stat and /proc/meminfo parsers
+    s1 = _OSMetricsReader.parse_proc_stat_cpu("cpu  1000 0 200 8800 0 0 0 0 0 0\ncpu0 500 0 100 4400\n")
+    s2 = _OSMetricsReader.parse_proc_stat_cpu("cpu  1300 0 300 9400 0 0 0 0 0 0\ncpu0 650 0 150 4700\n")
+    assert s1 == (8800, 10000) and s2 == (9400, 11000)
+    busy = (11000 - 10000) - (9400 - 8800)
+    assert round((busy / 1000.0) * 100.0, 1) == 40.0
+
+    mem = _OSMetricsReader.parse_proc_meminfo("MemTotal:       16384000 kB\nMemAvailable:    4096000 kB\n")
+    assert mem == (75.0, 4000.0, 16000.0), f"Unexpected mem parse: {mem}"
+
+    # Verify Linux Chrome lookup checks POSIX candidate binary names
+    with patch("qamar_browser.os.name", "posix"), patch("qamar_browser.Path.is_file", return_value=False), patch(
+        "qamar_browser.shutil.which",
+        side_effect=lambda cmd: "/usr/bin/google-chrome-stable" if cmd == "google-chrome-stable" else None,
+    ):
+        assert find_chrome_executable() == "/usr/bin/google-chrome-stable"
 
 
 def main() -> int:

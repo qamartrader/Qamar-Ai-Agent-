@@ -1907,15 +1907,20 @@ class RiskPanel:
 
     def _register_hotkey(self) -> None:
         try:
+            self.root.bind_all("<Control-Shift-X>", lambda _e: self.on_kill())
+            self.root.bind_all("<Control-Shift-x>", lambda _e: self.on_kill())
+        except Exception:
+            pass
+        try:
             import keyboard  # type: ignore
 
             keyboard.add_hotkey(self.hotkey, self.on_kill)
             self._hotkey_registered = True
         except Exception as exc:
             print(
-                f"[Panel warning] Could not register kill switch hotkey '{self.hotkey}' "
-                f"(may require administrator privileges on Windows): {exc}. "
-                "The KILL SWITCH button and Ctrl+C always work."
+                f"[Panel warning] Global kill switch hotkey '{self.hotkey}' inactive "
+                f"(may require administrator/root privileges): {exc}. "
+                "The KILL SWITCH button, in-window Ctrl+Shift+X, and Ctrl+C always work."
             )
 
     def _refresh_status(self) -> None:

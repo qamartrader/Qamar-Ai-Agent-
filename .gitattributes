@@ -2,6 +2,8 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+*.sh text eol=lf
+*.desktop text eol=lf
 *.png binary
 *.ico binary
 *.pdf binary

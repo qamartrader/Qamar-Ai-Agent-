@@ -208,7 +208,31 @@ class ExnessTerminal:
                     )
                     self._attached = False
                 except Exception as exc:
-                    raise self._classify_launch_error(exc) from exc
+                    exc_low = str(exc).lower()
+                    missing_chan = any(
+                        tok in exc_low
+                        for tok in ("not found", "executable", "failed to find", "cannot find", "channel")
+                    )
+                    from qamar_browser import find_chrome_executable
+
+                    chrome_path = find_chrome_executable() if missing_chan else None
+                    if chrome_path:
+                        try:
+                            self._context = self._pw.chromium.launch_persistent_context(
+                                user_data_dir=str(self.profile_dir),
+                                executable_path=chrome_path,
+                                headless=False,
+                                viewport={"width": 1600, "height": 900},
+                                args=[
+                                    "--disable-blink-features=AutomationControlled",
+                                    f"--remote-debugging-port={_QAMAR_LINK}",
+                                ],
+                            )
+                            self._attached = False
+                        except Exception as exc2:
+                            raise self._classify_launch_error(exc2) from exc2
+                    else:
+                        raise self._classify_launch_error(exc) from exc
                 self._apply_stealth(self._context)
 
             self._page = self._select_or_open_page()
